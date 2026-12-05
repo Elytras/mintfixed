@@ -151,6 +151,7 @@ impl LintCtxt {
             &PakReader,
             PathBuf,
             String,
+            &str,
         ) -> Result<(), LintError>,
     {
         self.for_each_mod(
@@ -167,6 +168,7 @@ impl LintCtxt {
                         pak_reader,
                         path_buf.to_path_buf(),
                         normalized_path,
+                        &p,
                     )?
                 }
 

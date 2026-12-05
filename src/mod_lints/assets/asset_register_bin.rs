@@ -13,7 +13,7 @@ impl Lint for AssetRegisterBinLint {
     fn check_mods(&mut self, lcx: &LintCtxt) -> Result<Self::Output, LintError> {
         let mut asset_register_bin_mods = BTreeMap::new();
 
-        lcx.for_each_mod_file(|mod_spec, _, _, raw_path, normalized_path| {
+        lcx.for_each_mod_file(|mod_spec, _, _, raw_path, normalized_path, _| {
             if let Some(filename) = raw_path.file_name()
                 && filename == "AssetRegistry.bin"
             {

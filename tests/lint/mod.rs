@@ -299,3 +299,55 @@ pub fn test_lint_unmodified_game_assets() {
         Some(&["a.uexp".to_string(), "a.uasset".to_string()].into())
     );
 }
+
+#[test]
+pub fn test_lint_unmodified_game_assets_mixed_case() {
+    // Game paths keep their casing (`FSD/...`) while the lint lowercases mod paths.
+    let dir = tempfile::tempdir().unwrap();
+    let write_pak = |name: &str, files: &[(&str, &[u8])]| {
+        let path = dir.path().join(name);
+        let mut pak = repak::PakBuilder::new().writer(
+            std::io::BufWriter::new(std::fs::File::create(&path).unwrap()),
+            repak::Version::V11,
+            "../../../".to_string(),
+            None,
+        );
+        for (file, data) in files {
+            pak.write_file(file, false, data).unwrap();
+        }
+        pak.write_index().unwrap();
+        path
+    };
+    let reference_pak_path = write_pak(
+        "reference.pak",
+        &[
+            ("FSD/Content/Game/BP_Same.uasset", b"same"),
+            ("FSD/Content/Game/BP_Changed.uasset", b"vanilla"),
+        ],
+    );
+    let mod_pak_path = write_pak(
+        "mod.pak",
+        &[
+            ("FSD/Content/Game/BP_Same.uasset", b"same"),
+            ("FSD/Content/Game/BP_Changed.uasset", b"modded"),
+        ],
+    );
+    let spec = ModSpecification {
+        url: "mixed_case".to_string(),
+    };
+
+    let LintReport {
+        unmodified_game_assets_mods,
+        ..
+    } = mint::mod_lints::run_lints(
+        &[LintId::UNMODIFIED_GAME_ASSETS].into(),
+        [(spec.clone(), mod_pak_path)].into(),
+        Some(reference_pak_path),
+    )
+    .unwrap();
+
+    assert_eq!(
+        unmodified_game_assets_mods.unwrap().get(&spec),
+        Some(&["fsd/content/game/bp_same.uasset".to_string()].into())
+    );
+}

@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::path::PathBuf;
@@ -41,9 +40,9 @@ impl Lint for UnmodifiedGameAssetsLint {
             .map(|(full_path, _path)| full_path.strip_prefix("../../../"))
             .collect::<Result<Vec<_>, _>>()?;
 
-        let game_file_hashes: std::sync::Arc<
-            std::sync::Mutex<BTreeMap<std::borrow::Cow<'_, str>, Vec<u8>>>,
-        > = Default::default();
+        // Keyed by the lowercased path, to match `for_each_mod_file`'s `normalized_path`.
+        let game_file_hashes: std::sync::Arc<std::sync::Mutex<BTreeMap<String, Vec<u8>>>> =
+            Default::default();
 
         full_paths.par_iter().zip(stripped).try_for_each_init(
             || (game_file_hashes.clone(), fs::File::open(game_pak_path)),
@@ -55,10 +54,10 @@ impl Lint for UnmodifiedGameAssetsLint {
                     &mut hasher,
                 )?;
                 let hash = hasher.finalize();
-                hashes
-                    .lock()
-                    .unwrap()
-                    .insert(stripped.to_slash_lossy(), hash.to_vec());
+                hashes.lock().unwrap().insert(
+                    stripped.to_slash_lossy().to_ascii_lowercase(),
+                    hash.to_vec(),
+                );
                 Ok(())
             },
         )?;
@@ -66,14 +65,12 @@ impl Lint for UnmodifiedGameAssetsLint {
         let mut unmodified_game_assets = BTreeMap::new();
 
         lcx.for_each_mod_file(
-            |mod_spec, mut pak_read_seek, pak_reader, _, normalized_path| {
-                if let Some(reference_hash) = game_file_hashes
-                    .lock()
-                    .unwrap()
-                    .get(&Cow::Owned(normalized_path.clone()))
+            |mod_spec, mut pak_read_seek, pak_reader, _, normalized_path, pak_entry| {
+                if let Some(reference_hash) = game_file_hashes.lock().unwrap().get(&normalized_path)
                 {
                     let mut hasher = sha2::Sha256::new();
-                    pak_reader.read_file(&normalized_path, &mut pak_read_seek, &mut hasher)?;
+                    // repak looks entries up case-sensitively by their in-pak name.
+                    pak_reader.read_file(pak_entry, &mut pak_read_seek, &mut hasher)?;
                     let mod_file_hash = hasher.finalize().to_vec();
 
                     if &mod_file_hash == reference_hash {

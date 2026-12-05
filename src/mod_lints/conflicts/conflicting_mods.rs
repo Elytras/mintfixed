@@ -17,7 +17,7 @@ impl Lint for ConflictingModsLint {
     fn check_mods(&mut self, lcx: &LintCtxt) -> Result<Self::Output, LintError> {
         let mut per_path_modifiers = BTreeMap::new();
 
-        lcx.for_each_mod_file(|mod_spec, _, _, _, normalized_path| {
+        lcx.for_each_mod_file(|mod_spec, _, _, _, normalized_path, _| {
             per_path_modifiers
                 .entry(normalized_path)
                 .and_modify(|modifiers: &mut IndexSet<ModSpecification>| {
