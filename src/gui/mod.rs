@@ -7,6 +7,7 @@ use mod_list::mod_list_style;
 use mod_list::mod_tags;
 mod bitfix;
 use bitfix::bitfix_menu;
+mod native_mods;
 mod profiles;
 mod settings;
 use crate::packages::profile as profile_package;
@@ -268,6 +269,7 @@ pub struct App {
     title_bar_icon: title_bar_icon::TitleBarIcon,
     crash_history: crash_history::CrashHistory,
     bitfix_menu: bitfix_menu::BitfixMenu,
+    native_mods: native_mods::NativeModsUi,
     args: Option<Vec<String>>,
     tx: Sender<message::Message>,
     rx: Receiver<message::Message>,
@@ -446,6 +448,7 @@ impl App {
             title_bar_icon: Default::default(),
             crash_history: crash_history::CrashHistory::default(),
             bitfix_menu: bitfix_menu::BitfixMenu::default(),
+            native_mods: Default::default(),
             args,
             tx,
             rx,

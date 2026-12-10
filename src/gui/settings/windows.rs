@@ -432,6 +432,15 @@ impl App {
                         }
                         ui.end_row();
 
+                        ui.label("Native (DLL) mods:");
+                        if let Some(status) = ui
+                            .vertical(|ui| crate::gui::native_mods::settings(ui, &mut self.native_mods, &mut self.state.config))
+                            .inner
+                        {
+                            self.status_state.last_action = Some(status);
+                        }
+                        ui.end_row();
+
                         ui.label("Enable Bitfix:");
                         let busy = self.install_state.integrate_rid.is_some()
                             || self.install_state.update_rid.is_some()
