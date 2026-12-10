@@ -322,6 +322,11 @@ impl Record {
         if before.bitfix_enabled != desired.bitfix_enabled {
             reasons.push("Bitfix setting changed".into());
         }
+        if before.native_mods_trusted != desired.native_mods_trusted
+            || before.native_mods_expert != desired.native_mods_expert
+        {
+            reasons.push("Native mod trust changed".into());
+        }
         if before.entries != desired.entries {
             let mut old = before
                 .entries
