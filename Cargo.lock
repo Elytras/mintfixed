@@ -3295,6 +3295,7 @@ dependencies = [
  "indexmap 2.11.0",
  "inventory",
  "itertools 0.14.0",
+ "libc",
  "mint_lib",
  "mockall",
  "modio",

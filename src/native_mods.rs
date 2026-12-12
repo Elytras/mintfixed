@@ -44,8 +44,9 @@ use crate::providers::{ModInfo, ModSpecification};
 const OWNED: &str = "mint_owned.txt";
 /// In a storage folder: the game's `Binaries/Win64` it serves, so `withdraw_all` finds the pointer.
 const GAME: &str = "game.txt";
-/// A copy that could not be deleted (the game had it loaded) is renamed to this, and removed by
-/// the next install. The hook only loads allowlisted names, never these.
+/// A copy that could not be deleted (the game had it loaded) is renamed to this, plus a digit when
+/// that name is taken, and removed by the next install. The hook only loads allowlisted names,
+/// never these.
 const REVOKED: &str = ".revoked";
 
 pub fn is_native(info: &ModInfo) -> bool {
@@ -256,8 +257,14 @@ fn read_allowlist(dir: &Path) -> Result<Vec<Entry>, String> {
 /// stays here until it is really gone. Nothing else in the folder is ever deleted.
 type Owned = BTreeMap<String, String>;
 
+/// The original name of a copy renamed aside (`<name>.revoked` or `<name>.revoked<digit>`).
+fn revoked_base(name: &str) -> Option<&str> {
+    let (base, n) = name.rsplit_once(REVOKED)?;
+    (n.len() <= 1 && n.bytes().all(|b| b.is_ascii_digit())).then_some(base)
+}
+
 fn is_owned_name(name: &str) -> bool {
-    is_safe_name(name.strip_suffix(REVOKED).unwrap_or(name))
+    is_safe_name(revoked_base(name).unwrap_or(name))
 }
 
 /// The ownership list, or an error when it exists but cannot be read: an unreadable list must not
@@ -283,34 +290,101 @@ fn write_owned(dir: &Path, owned: &Owned) -> std::io::Result<()> {
     write_atomic(&dir.join(OWNED), &text)
 }
 
-/// Remove an owned file. A copy the running game holds is renamed aside instead, and the owned
-/// record follows it to the new name; a record is dropped only once its file is gone.
-fn remove_owned(dir: &Path, owned: &mut Owned, key: &str) {
+/// Remove an owned file. A copy the running game holds is renamed aside instead, under a name
+/// that no file holds yet (never over one, ours or not), and the owned record follows it; the
+/// new name is recorded before the rename, as a copy's name is before its file is created. A
+/// record is dropped only once its file is gone. Returns whether a file is left.
+fn remove_owned(dir: &Path, owned: &mut Owned, key: &str) -> bool {
     let Some(name) = owned.get(key).cloned() else {
-        return;
+        return false;
     };
     let path = dir.join(&name);
-    match std::fs::remove_file(&path) {
-        Ok(()) => {
+    let e = match std::fs::remove_file(&path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => e,
+        _ => {
             owned.remove(key);
+            return false;
         }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-            owned.remove(key);
+    };
+    if revoked_base(&name).is_some() {
+        warn!("native mods: cannot remove {name} yet: {e}");
+        return true;
+    }
+    // ponytail: ten aside names per copy; each is retried by every install, so they never pile up.
+    for n in ["", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+        let aside = format!("{name}{REVOKED}{n}");
+        let aside_key = name_key(&aside);
+        if owned.contains_key(&aside_key) {
+            continue;
         }
-        Err(e) if name.ends_with(REVOKED) => {
-            warn!("native mods: cannot remove {name} yet: {e}");
+        owned.insert(aside_key.clone(), aside.clone());
+        if let Err(e2) = write_owned(dir, owned) {
+            owned.remove(&aside_key);
+            warn!("native mods: cannot remove {name} yet: {e}; cannot record a new name: {e2}");
+            return true;
         }
-        Err(e) => {
-            let aside = format!("{name}{REVOKED}");
-            match std::fs::rename(&path, dir.join(&aside)) {
-                Ok(()) => {
-                    owned.remove(key);
-                    owned.insert(name_key(&aside), aside);
+        match rename_new(&path, &dir.join(&aside)) {
+            Ok(()) => {
+                owned.remove(key);
+                return true;
+            }
+            Err(e2) => {
+                owned.remove(&aside_key);
+                if e2.kind() != ErrorKind::AlreadyExists {
+                    warn!("native mods: cannot remove or rename {name} yet: {e}; {e2}");
+                    return true;
                 }
-                Err(e2) => warn!("native mods: cannot remove or rename {name} yet: {e}; {e2}"),
             }
         }
     }
+    warn!("native mods: cannot remove {name} yet, and every name to set it aside is taken: {e}");
+    true
+}
+
+/// Rename `from` to `to` only if nothing is at `to`: unlike `std::fs::rename`, never replaces a
+/// file. An existing target fails with `ErrorKind::AlreadyExists`.
+#[cfg(windows)]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    use windows::core::HSTRING;
+    // No MOVEFILE_REPLACE_EXISTING. The HRESULT carries the Win32 code in its low 16 bits.
+    unsafe {
+        MoveFileExW(
+            &HSTRING::from(from.as_os_str()),
+            &HSTRING::from(to.as_os_str()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xFFFF))
+}
+
+#[cfg(target_os = "linux")]
+fn rename_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    let from = CString::new(from.as_os_str().as_bytes())?;
+    let to = CString::new(to.as_os_str().as_bytes())?;
+    // renameat2(RENAME_NOREPLACE); a filesystem without it fails, and the copy stays as it is.
+    let r = unsafe {
+        libc::syscall(
+            libc::SYS_renameat2,
+            libc::AT_FDCWD,
+            from.as_ptr(),
+            libc::AT_FDCWD,
+            to.as_ptr(),
+            libc::RENAME_NOREPLACE,
+        )
+    };
+    if r == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn rename_new(_: &Path, _: &Path) -> std::io::Result<()> {
+    Err(ErrorKind::Unsupported.into())
 }
 
 /// Copy `from` to the owned name `target`, streamed. `overwrite` only for a name Mintfixed
@@ -701,17 +775,14 @@ pub fn prune(
     let drop = drop.unwrap_or_else(|| {
         owned
             .iter()
-            .filter(|(k, n)| !keep.contains(*k) && !n.ends_with(REVOKED))
+            .filter(|(k, n)| !keep.contains(*k) && revoked_base(n).is_none())
             .map(|(k, _)| k.clone())
             .collect()
     });
     let mut pruned = Pruned::default();
     for key in drop {
         pruned.dropped += 1;
-        let aside = name_key(&format!("{key}{REVOKED}"));
-        let had_aside = owned.contains_key(&aside);
-        remove_owned(&dir, &mut owned, &key);
-        if owned.contains_key(&key) || (!had_aside && owned.contains_key(&aside)) {
+        if remove_owned(&dir, &mut owned, &key) {
             pruned.locked += 1;
         }
     }
@@ -1110,11 +1181,12 @@ mod tests {
         let a = g.file("a.dll", b"MZ a");
         g.publish(std::slice::from_ref(&a)).unwrap();
         // Make the copy undeletable on every OS: a non-empty directory in its place, and a
-        // non-empty directory where it would be renamed to.
+        // non-empty directory at every name it could be renamed to.
         let copy = g.dir.join("mintmod_a.dll");
         fs::remove_file(&copy).unwrap();
-        for d in [copy.clone(), g.dir.join("mintmod_a.dll.revoked")] {
-            fs::create_dir_all(d.join("held")).unwrap();
+        fs::create_dir_all(copy.join("held")).unwrap();
+        for n in ["", "1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+            fs::create_dir_all(g.dir.join(format!("mintmod_a.dll.revoked{n}/held"))).unwrap();
         }
         let pruned = prune(&g.installation, &g.data, &BTreeMap::new()).unwrap();
         assert_eq!(
@@ -1131,6 +1203,35 @@ mod tests {
                 .contains_key(&name_key("mintmod_a.dll")),
             "still Mintfixed's to clean up"
         );
+    }
+
+    #[test]
+    fn setting_a_copy_aside_never_replaces_a_file() {
+        let g = game();
+        let a = g.file("a.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&a)).unwrap();
+        // Undeletable but renameable (an empty directory), with a foreign file at the first
+        // aside name: the copy goes to the next free name, the foreign file is untouched.
+        let copy = g.dir.join("mintmod_a.dll");
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        let foreign = g.dir.join("mintmod_a.dll.revoked");
+        fs::write(&foreign, b"not ours").unwrap();
+        let pruned = prune(&g.installation, &g.data, &BTreeMap::new()).unwrap();
+        assert_eq!(pruned.locked, 1);
+        assert_eq!(fs::read(&foreign).unwrap(), b"not ours");
+        assert!(g.dir.join("mintmod_a.dll.revoked1").is_dir() && !copy.exists());
+        let owned = read_owned(&g.dir).unwrap();
+        assert_eq!(
+            owned.values().collect::<Vec<_>>(),
+            ["mintmod_a.dll.revoked1"]
+        );
+        // Released: the next install removes ours and still leaves the foreign file alone.
+        fs::remove_dir(g.dir.join("mintmod_a.dll.revoked1")).unwrap();
+        fs::write(g.dir.join("mintmod_a.dll.revoked1"), b"MZ a").unwrap();
+        g.publish(&[]).unwrap();
+        assert!(!g.dir.join("mintmod_a.dll.revoked1").exists());
+        assert_eq!(fs::read(&foreign).unwrap(), b"not ours");
     }
 
     #[test]

@@ -101,8 +101,9 @@ install again.
 5. **Revoking.** *Don't trust it* (in the review, which opens for a missing or unreadable file
    too) and *Revoke all trust* rewrite the allowlist first, so the DLL
    cannot load at the next game start even if its file cannot be deleted (a running game holds
-   it). Then the copy is deleted, or renamed `.revoked`; the ownership record follows it to that
-   name and is dropped only once the file is really gone. Only `.revoked` files with a record are
+   it). Then the copy is deleted, or renamed `.revoked` (`.revoked1`…`.revoked9` when that name is
+   taken: the rename never replaces an existing file); the new name is recorded before the
+   rename, and the record is dropped only once the file is really gone. Only `.revoked` files with a record are
    ever deleted. If the allowlist cannot be rewritten, or the trust
    cannot be saved, MINT says so instead of reporting a successful revoke. A running game keeps
    running a DLL it has already loaded until DRG exits. Trust cannot change while an install or
