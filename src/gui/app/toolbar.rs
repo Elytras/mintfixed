@@ -422,10 +422,11 @@ impl App {
                 .invalidate(&self.state);
             self.diagnostics.invalidate_conflict_report();
             debug!("uninstalling mods: pak_path = {}", pak_path.display());
-            self.status_state.last_action = Some(match uninstall(pak_path, mods) {
-                Ok(()) => LastAction::success("Successfully uninstalled mods".to_string()),
-                Err(e) => LastAction::failure(format!("Failed to uninstall mods: {e}")),
-            });
+            self.status_state.last_action =
+                Some(match uninstall(pak_path, mods, &self.state.dirs.data_dir) {
+                    Ok(()) => LastAction::success("Successfully uninstalled mods".to_string()),
+                    Err(e) => LastAction::failure(format!("Failed to uninstall mods: {e}")),
+                });
         }
     }
 

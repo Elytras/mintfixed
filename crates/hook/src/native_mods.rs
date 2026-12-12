@@ -1,9 +1,11 @@
 #![allow(clippy::missing_transmute_annotations)]
 
-//! The native (DLL) mod loader. Integration copies each DLL the user trusted into
-//! `Binaries/Win64/mint_native/` and lists it, with its SHA-256, in `mint_installed.txt`. The
-//! `WinMain` detour calls `load_all` before the engine starts; each mod gets the `MintApi` table
-//! (`native/mint_native_mod.h`, which must stay in step with the struct below).
+//! The native (DLL) mod loader. Integration copies each DLL the user trusted into this
+//! installation's storage folder in Mintfixed's application data and lists it, with its SHA-256,
+//! in `mint_installed.txt` there; the only thing in the game folder is the pointer
+//! `Binaries/Win64/mint_native.txt`. The `WinMain` detour calls `load_all` before the engine
+//! starts; each mod gets the `MintApi` table (`native/mint_native_mod.h`, which must stay in step
+//! with the struct below). A game started straight from Steam reads the same pointer.
 //!
 //! Every native mod is arbitrary code with the player's full rights. This loader only makes sure a
 //! DLL is the one the player trusted and implements the API; it cannot make it safe. The manifest
@@ -19,14 +21,15 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use mint_lib::native_manifest::{
-    self as manifest, DIR, LoadState, MANIFEST, PREFIX, STATUS, Session, StatusRow,
+    self as manifest, BOOTSTRAP, DATA_DIR, INSTALL_ID, LoadState, MANIFEST, PREFIX, STATUS,
+    Session, StatusRow,
 };
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 use windows::{
     Win32::System::LibraryLoader::{
-        GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-        LoadLibraryExW,
+        GetModuleHandleW, GetProcAddress, LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
     },
     core::{HSTRING, PCSTR},
 };
@@ -63,8 +66,56 @@ type ModRef = &'static MintMod;
 
 static LOADED: Mutex<Vec<(ModRef, Option<unsafe extern "C" fn()>)>> = Mutex::new(Vec::new());
 
-fn manifest_dir() -> Option<PathBuf> {
-    Some(std::env::current_exe().ok()?.parent()?.join(DIR))
+/// The storage folder the game folder's pointer (`mint_native.txt` beside the exe) names, once it
+/// is proven to be this installation's: `Ok(None)` when there is no pointer (no native mods),
+/// `Err` (load nothing) when anything about it is off. There is no fallback to any other folder.
+fn resolve_storage(bin: &Path) -> std::result::Result<Option<PathBuf>, String> {
+    let text = match std::fs::read_to_string(bin.join(BOOTSTRAP)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("cannot read {BOOTSTRAP}: {e}")),
+    };
+    let pointer = manifest::parse_bootstrap(&text)
+        .map_err(|e| format!("{BOOTSTRAP} is invalid ({e}); run Install in Mintfixed"))?;
+    let storage = game_path(&pointer.storage)?;
+    let id = std::fs::read_to_string(storage.join(INSTALL_ID)).map_err(|e| {
+        format!(
+            "the native mod folder Mintfixed set up cannot be read ({e}); run Install in Mintfixed"
+        )
+    })?;
+    if id.trim_end() != pointer.install_id {
+        return Err(
+            "the native mod folder belongs to another installation; run Install in Mintfixed"
+                .into(),
+        );
+    }
+    Ok(Some(storage))
+}
+
+/// The storage path as this process can open it. A Mintfixed on Linux writes the Unix path; under
+/// Wine/Proton it is converted with Wine's own mapping (`wine_get_dos_file_name`), so no drive
+/// letter is assumed. A Unix path with no Wine to convert it loads nothing.
+fn game_path(path: &str) -> std::result::Result<PathBuf, String> {
+    if !path.starts_with('/') {
+        return Ok(PathBuf::from(path));
+    }
+    type DosName = unsafe extern "system" fn(*const c_char) -> *mut u16;
+    let unix = CString::new(path).map_err(|_| "bad storage path".to_string())?;
+    let convert: DosName = unsafe {
+        let kernel32 = GetModuleHandleW(windows::core::w!("kernel32.dll"))
+            .map_err(|e| format!("kernel32: {e}"))?;
+        let f = GetProcAddress(kernel32, PCSTR(c"wine_get_dos_file_name".as_ptr().cast()))
+            .ok_or("a Linux storage path, but this is not Wine")?;
+        std::mem::transmute(f)
+    };
+    // ponytail: the converted name (Wine's process heap) is leaked; this runs once per game start.
+    let wide = unsafe { convert(unix.as_ptr()) };
+    if wide.is_null() {
+        return Err("Wine cannot map the native mod folder's Linux path".into());
+    }
+    let len = (0..).take_while(|&i| unsafe { *wide.add(i) } != 0).count();
+    let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(wide, len) });
+    Ok(PathBuf::from(name))
 }
 
 /// Load every DLL in the manifest. Runs in the `WinMain` detour: on the main thread, outside the
@@ -73,13 +124,27 @@ fn manifest_dir() -> Option<PathBuf> {
 /// mod can still crash or hang the game's start. That is why every step is recorded in
 /// `mint_load_status.txt` *before* it is taken (see `Status`).
 pub fn load_all() {
-    let Some(dir) = manifest_dir() else { return };
+    let Some(bin) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf))
+    else {
+        return;
+    };
+    let dir = match resolve_storage(&bin) {
+        Ok(Some(dir)) => dir,
+        Ok(None) => return,
+        Err(why) => {
+            error!("native mods: NONE loaded: {why}");
+            crate::startup_checkpoint(&format!("Native mods: none loaded: {why}"));
+            return;
+        }
+    };
     let started_unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
     let mut status = Status {
-        path: dir.is_dir().then(|| dir.join(STATUS)),
+        path: Some(dir.join(STATUS)),
         session: Session {
             pid: std::process::id(),
             started_unix_ms,
@@ -243,8 +308,8 @@ fn load_one(
         "native mod {file}: loading untrusted-by-MINT native code (sha256 {actual}) AT THE PLAYER'S OWN RISK"
     );
     step(LoadState::Mapping);
-    // Its imports resolve from System32 and the game's own folder only: never from mint_native/,
-    // the working directory or PATH, none of which MINT hashed.
+    // Its imports resolve from System32 and the game's own folder only: never from the storage
+    // folder, the working directory or PATH, none of which MINT hashed.
     let module = unsafe {
         LoadLibraryExW(
             &HSTRING::from(path.as_os_str()),
@@ -288,7 +353,8 @@ fn load_one(
     let name = stem[PREFIX.len()..].to_string();
     let mint_mod: ModRef = Box::leak(Box::new(MintMod {
         name_c: CString::new(name.clone()).unwrap_or_default(),
-        data_dir: dir.join(&name),
+        // Shared by every installation: `<data_dir>/native_mods/data/<mod>/`.
+        data_dir: dir.parent().unwrap_or(dir).join(DATA_DIR).join(&name),
         data_dir_c: OnceLock::new(),
         name,
     }));
@@ -401,9 +467,48 @@ mod tests {
     }
 
     #[test]
+    fn the_pointer_must_name_this_installations_storage() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("Win64");
+        let storage = tmp.path().join("native_mods").join("0123456789abcdef");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&storage).unwrap();
+        assert_eq!(
+            resolve_storage(&bin),
+            Ok(None),
+            "no pointer: no native mods"
+        );
+        let pointer = |storage: &Path| {
+            let b = manifest::Bootstrap {
+                install_id: "0123456789abcdef".into(),
+                storage: storage.display().to_string(),
+            };
+            std::fs::write(bin.join(BOOTSTRAP), manifest::render_bootstrap(&b)).unwrap();
+        };
+        pointer(&storage);
+        assert!(
+            resolve_storage(&bin).is_err(),
+            "no install id in the storage"
+        );
+        std::fs::write(storage.join(INSTALL_ID), "fedcba9876543210\n").unwrap();
+        assert!(
+            resolve_storage(&bin).is_err(),
+            "another installation's storage"
+        );
+        std::fs::write(storage.join(INSTALL_ID), "0123456789abcdef\n").unwrap();
+        assert_eq!(resolve_storage(&bin), Ok(Some(storage.clone())));
+        pointer(&tmp.path().join("moved-away"));
+        assert!(resolve_storage(&bin).is_err(), "never a fallback");
+        std::fs::write(bin.join(BOOTSTRAP), "garbage").unwrap();
+        assert!(resolve_storage(&bin).is_err());
+        // Not Wine here: a Linux path cannot be resolved, so nothing loads.
+        assert!(game_path("/home/me/.local/share/mint/native_mods/x").is_err());
+    }
+
+    #[test]
     fn loader_runs_only_valid_unchanged_dlls_and_reports_each_outcome() {
         let tmp = tempfile::tempdir().unwrap();
-        let dir = tmp.path().join(DIR);
+        let dir = tmp.path().join("native_mods").join("0123456789abcdef");
         std::fs::create_dir_all(&dir).unwrap();
         let mut entries = Vec::new();
         for (name, cfg) in [

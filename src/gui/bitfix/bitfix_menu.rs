@@ -265,6 +265,7 @@ impl App {
     ) {
         let mut config: mint_lib::mod_info::MetaConfig = self.state.config.deref().into();
         config.native_mods_approved = Some(approved_native);
+        config.native_data_dir = Some(self.state.dirs.data_dir.clone());
         self.install_state
             .installation_tracker
             .invalidate(&self.state);

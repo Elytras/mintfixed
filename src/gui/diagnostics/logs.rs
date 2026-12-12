@@ -318,8 +318,9 @@ pub(super) fn show(ui: &mut Ui, state: &State) {
                         ("bitfix.txt", bin.join("bitfix.txt")),
                         // Not mint_installed.txt: it holds the user's source paths.
                         (
-                            "mint_native/mint_load_status.txt",
-                            bin.join("mint_native").join("mint_load_status.txt"),
+                            "mint_load_status.txt",
+                            crate::native_mods::storage_dir(data_dir, installation)
+                                .join(mint_lib::native_manifest::STATUS),
                         ),
                     ]
                     .into_iter()

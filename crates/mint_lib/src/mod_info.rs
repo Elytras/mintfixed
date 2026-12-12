@@ -211,7 +211,7 @@ pub struct MetaConfig {
     #[serde(skip)]
     pub bitfix_enabled: bool,
     /// Integration-only: native (DLL) mods the user trusted, path -> SHA-256. The hook reads
-    /// `mint_native/mint_installed.txt` instead.
+    /// the allowlist the game-folder pointer names instead.
     #[serde(skip)]
     pub native_mods_trusted: std::collections::BTreeMap<String, String>,
     /// Integration-only: the exact native DLL set (path -> SHA-256) the user confirmed for this
@@ -219,6 +219,10 @@ pub struct MetaConfig {
     /// `None` only where no confirmation step exists (the CLI): trust alone decides there.
     #[serde(skip)]
     pub native_mods_approved: Option<std::collections::BTreeMap<String, String>>,
+    /// Integration-only: Mintfixed's application data folder, where native mod storage lives.
+    /// `None` where there is none: then no native mod can be installed.
+    #[serde(skip)]
+    pub native_data_dir: Option<std::path::PathBuf>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MetaMod {

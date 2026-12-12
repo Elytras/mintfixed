@@ -2,8 +2,15 @@
 //!
 //! A native mod is arbitrary code with the user's full rights. MINT only installs one the user
 //! explicitly trusted, recorded as path + SHA-256 in the config, so a changed file is untrusted
-//! again. Integration copies each trusted DLL into `Binaries/Win64/mint_native/` as
+//! again. Integration copies each trusted DLL into the installation's storage folder in
+//! Mintfixed's application data, `<data_dir>/native_mods/<installation id>/`, as
 //! `mintmod_<name>.dll` (so it never stands in for a system or engine DLL of the same name).
+//!
+//! The game folder holds only a pointer, `Binaries/Win64/mint_native.txt` (installation id and
+//! storage path), and that pointer is what authorizes native loading at all: an install or
+//! uninstall removes it before anything else changes, an install writes it as its very last step,
+//! and moving or resetting the application data location withdraws every pointer first
+//! (`withdraw_all`). The hook loads nothing without a pointer whose storage carries the same id.
 //!
 //! Two lists live beside the copies, kept apart on purpose:
 //! - `mint_installed.txt`, the hook's execution allowlist (format in `mint_lib::native_manifest`).
@@ -23,9 +30,9 @@ use std::sync::Mutex;
 
 use fs_err as fs;
 use mint_lib::DRGInstallation;
-pub use mint_lib::native_manifest::DIR;
 use mint_lib::native_manifest::{
-    self as manifest, Entry, MANIFEST, PREFIX, STATUS, is_safe_name, name_key,
+    self as manifest, BOOTSTRAP, Bootstrap, DIR, Entry, INSTALL_ID, LEGACY_DIR, MANIFEST, PREFIX,
+    STATUS, is_safe_name, name_key,
 };
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -35,6 +42,8 @@ use crate::integrate::IntegrationError;
 use crate::providers::{ModInfo, ModSpecification};
 
 const OWNED: &str = "mint_owned.txt";
+/// In a storage folder: the game's `Binaries/Win64` it serves, so `withdraw_all` finds the pointer.
+const GAME: &str = "game.txt";
 /// A copy that could not be deleted (the game had it loaded) is renamed to this, and removed by
 /// the next install. The hook only loads allowlisted names, never these.
 const REVOKED: &str = ".revoked";
@@ -156,8 +165,56 @@ fn err(msg: String) -> IntegrationError {
     IntegrationError::GenericError { msg }
 }
 
-fn dir_of(installation: &DRGInstallation) -> PathBuf {
-    installation.binaries_directory().join(DIR)
+/// One id per DRG installation (its root folder), so several installations can share one
+/// application data folder without sharing authorization or ownership.
+pub fn installation_id(installation: &DRGInstallation) -> String {
+    let root = std::path::absolute(&installation.root).unwrap_or(installation.root.clone());
+    hex::encode(Sha256::digest(root.to_string_lossy().as_bytes()))[..16].to_owned()
+}
+
+/// The installation's storage folder in `data_dir`, as an absolute path.
+pub fn storage_dir(data_dir: &Path, installation: &DRGInstallation) -> PathBuf {
+    std::path::absolute(data_dir)
+        .unwrap_or(data_dir.to_path_buf())
+        .join(DIR)
+        .join(installation_id(installation))
+}
+
+fn bootstrap_path(installation: &DRGInstallation) -> PathBuf {
+    installation.binaries_directory().join(BOOTSTRAP)
+}
+
+fn read_bootstrap(bin: &Path) -> Option<Result<Bootstrap, String>> {
+    match std::fs::read_to_string(bin.join(BOOTSTRAP)) {
+        Ok(text) => Some(manifest::parse_bootstrap(&text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => Some(Err(e.to_string())),
+    }
+}
+
+/// Whether the game's pointer authorizes exactly this storage folder.
+fn points_to(installation: &DRGInstallation, storage: &Path) -> bool {
+    let Some(Ok(b)) = read_bootstrap(&installation.binaries_directory()) else {
+        return false;
+    };
+    b.install_id == installation_id(installation) && same_dir(Path::new(&b.storage), storage)
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
+}
+
+/// The installation's storage, or an install error: the caller has no application data folder.
+fn storage_or_err(
+    data_dir: Option<&Path>,
+    installation: &DRGInstallation,
+) -> Result<PathBuf, IntegrationError> {
+    data_dir
+        .map(|d| storage_dir(d, installation))
+        .ok_or_else(|| err("native mods need Mintfixed's application data folder".into()))
 }
 
 /// Replace `path` whole: readers see the old file or the new one, never a part.
@@ -194,7 +251,7 @@ fn read_allowlist(dir: &Path) -> Result<Vec<Entry>, String> {
     }
 }
 
-/// Mintfixed's cleanup authority: every file it created in `mint_native/` and has not removed yet,
+/// Mintfixed's cleanup authority: every file it created in the storage folder and has not removed yet,
 /// keyed by `name_key` (one key, one physical file). A `.revoked` name is a copy renamed aside and
 /// stays here until it is really gone. Nothing else in the folder is ever deleted.
 type Owned = BTreeMap<String, String>;
@@ -273,36 +330,108 @@ fn copy_to(from: &Path, target: &Path, overwrite: bool) -> std::io::Result<()> {
     dst.sync_all()
 }
 
-/// First step of every install and of uninstall, before anything else changes: no native DLL may
-/// run until `publish` has checked a new set. Ownership is not touched.
+/// First step of every install and of uninstall, before anything else changes: remove the game's
+/// pointer, so no native DLL may run until `publish` has checked a new set and written a new one.
+/// Works without knowing any application data folder. Ownership is not touched.
 pub fn disable(installation: &DRGInstallation) -> Result<(), IntegrationError> {
-    remove_if_present(&dir_of(installation).join(MANIFEST))?;
+    let bin = installation.binaries_directory();
+    remove_if_present(&bin.join(BOOTSTRAP))?;
+    // An earlier development build's allowlist in the game folder; that hook read it there.
+    remove_if_present(&bin.join(LEGACY_DIR).join(MANIFEST))?;
     Ok(())
 }
 
+/// Before Mintfixed's application data moves or is reset (`appdata_location`): take away every
+/// pointer to a storage folder in `data_dir`, so no game can load DLLs from a folder that is about
+/// to move or be left behind. A pointer is removed whenever it names one of these installations,
+/// even one that now points into another application data folder: failing closed costs one
+/// Install. An error means some pointer may remain, and the move must not start.
+pub fn withdraw_all(data_dir: &Path) -> std::io::Result<()> {
+    let root = data_dir.join(DIR);
+    let entries = match std::fs::read_dir(&root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    for entry in entries {
+        let storage = entry?.path();
+        let id = storage
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if !manifest::is_install_id(&id) {
+            continue; // the shared `data/` folder
+        }
+        if let Ok(bin) = std::fs::read_to_string(storage.join(GAME)) {
+            let bin = PathBuf::from(bin.trim_end());
+            if let Some(Ok(b)) = read_bootstrap(&bin)
+                && b.install_id == id
+            {
+                remove_if_present(&bin.join(BOOTSTRAP))?;
+                info!("native mods: authorization withdrawn before the data folder moves");
+            }
+        }
+        remove_if_present(&storage.join(MANIFEST))?;
+    }
+    Ok(())
+}
+
+/// Remove what an earlier development build left in `Binaries/Win64/mint_native/`: only files its
+/// own ownership list names, then the lists. Best effort: nothing there is ever loaded again.
+fn clean_legacy(installation: &DRGInstallation) {
+    let dir = installation.binaries_directory().join(LEGACY_DIR);
+    let Ok(text) = std::fs::read_to_string(dir.join(OWNED)) else {
+        return;
+    };
+    let mut left = 0;
+    for name in text.lines().filter(|l| is_owned_name(l)) {
+        for n in [name.to_owned(), format!("{name}{REVOKED}")] {
+            if let Err(e) = std::fs::remove_file(dir.join(&n))
+                && e.kind() != ErrorKind::NotFound
+            {
+                left += 1;
+            }
+        }
+    }
+    if left == 0 {
+        for list in [MANIFEST, OWNED, STATUS] {
+            std::fs::remove_file(dir.join(list)).ok();
+        }
+        std::fs::remove_dir(&dir).ok();
+    }
+}
+
 /// Last step of an install, once mods_P.pak and its lobby meta (which list these DLLs) are in
-/// place: make `mint_native/` hold exactly `mods`, each copy verified against the hash the user
+/// place: make the storage folder hold exactly `mods`, each copy verified against the hash the user
 /// confirmed, then publish the allowlist. Only files Mintfixed created are removed; a file of the
 /// same name it did not create is refused, whatever its contents. Each mod's data folder is kept.
 pub fn publish(
     installation: &DRGInstallation,
+    data_dir: Option<&Path>,
     mods: &[NativeFile],
 ) -> Result<(), IntegrationError> {
-    publish_checked(installation, mods, &LIVE_TRUST)
+    publish_checked(installation, data_dir, mods, &LIVE_TRUST)
 }
 
 /// Every fallible step (validation, ownership records, copies and their verification, cleanup
-/// bookkeeping) comes before the allowlist write, which is the one commit point: an error from
-/// here always leaves native loading off.
+/// bookkeeping, the allowlist) comes before the game's pointer is written, which is the one
+/// commit point: an error from here always leaves native loading off.
 fn publish_checked(
     installation: &DRGInstallation,
+    data_dir: Option<&Path>,
     mods: &[NativeFile],
     live: &Mutex<Option<BTreeMap<String, String>>>,
 ) -> Result<(), IntegrationError> {
-    let dir = dir_of(installation);
     // Normally gone already (`disable`); a caller that skipped it still never leaves the old
-    // allowlist live while files change.
+    // pointer live while files change.
     disable(installation)?;
+    clean_legacy(installation);
+    let dir = match data_dir {
+        Some(data_dir) => storage_dir(data_dir, installation),
+        None if mods.is_empty() => return Ok(()),
+        None => return Err(storage_or_err(None, installation).unwrap_err()),
+    };
+    remove_if_present(&dir.join(MANIFEST))?;
     let mut owned = read_owned(&dir)?;
     let owned_before = owned.clone();
     // What is on disk, by identity: on a case-sensitive Linux disk two spellings can both exist.
@@ -335,7 +464,7 @@ fn publish_checked(
             .find(|n| owned.get(&key) != Some(*n))
         {
             return Err(err(format!(
-                "{DIR}/{foreign} already exists and was not created by Mintfixed; remove or rename it"
+                "{foreign} already exists in the native mod folder and was not created by Mintfixed; remove or rename it"
             )));
         }
         new.push(Entry {
@@ -347,6 +476,10 @@ fn publish_checked(
 
     if !new.is_empty() {
         fs::create_dir_all(&dir)?;
+        let id = installation_id(installation);
+        write_atomic(&dir.join(INSTALL_ID), &format!("{id}\n"))?;
+        let bin = std::path::absolute(installation.binaries_directory())?;
+        write_atomic(&dir.join(GAME), &format!("{}\n", bin.display()))?;
     }
     for ((source, path, _), entry) in mods.iter().zip(&new) {
         let key = name_key(&entry.name);
@@ -376,7 +509,7 @@ fn publish_checked(
                     owned.remove(&key);
                     write_owned(&dir, &owned)?;
                     return Err(err(format!(
-                        "{DIR}/{} appeared during installation and was not created by Mintfixed",
+                        "{} appeared in the native mod folder during installation and was not created by Mintfixed",
                         entry.name
                     )));
                 }
@@ -415,39 +548,67 @@ fn publish_checked(
             )));
         }
         write_atomic(&dir.join(MANIFEST), &manifest::render(&new))?;
+        let pointer = Bootstrap {
+            install_id: installation_id(installation),
+            storage: dir.to_string_lossy().into_owned(),
+        };
+        // The commit: from here the hook may load these DLLs.
+        write_atomic(
+            &bootstrap_path(installation),
+            &manifest::render_bootstrap(&pointer),
+        )?;
     }
 
     // Nothing fallible after the commit.
-    if owned.is_empty() {
-        std::fs::remove_dir(&dir).ok(); // Only when empty: data folders stay.
+    if new.is_empty() && owned.is_empty() {
+        for file in [INSTALL_ID, GAME, STATUS] {
+            std::fs::remove_file(dir.join(file)).ok();
+        }
+        std::fs::remove_dir(&dir).ok();
     }
     if !new.is_empty() {
-        info!("native mods: {} DLL(s) installed into {DIR}", new.len());
+        info!("native mods: {} DLL(s) installed", new.len());
     }
     Ok(())
 }
 
 /// The DLLs the hook is allowed to load now. Empty when there are none or the list is invalid
 /// (the hook then loads none either).
-pub fn installed(installation: &DRGInstallation) -> Vec<Entry> {
-    read_allowlist(&dir_of(installation)).unwrap_or_default()
+pub fn installed(installation: &DRGInstallation, data_dir: &Path) -> Vec<Entry> {
+    let dir = storage_dir(data_dir, installation);
+    if !points_to(installation, &dir) {
+        return Vec::new();
+    }
+    read_allowlist(&dir).unwrap_or_default()
+}
+
+/// Whether the game points at a storage folder other than this application data folder's (an
+/// install made with another `--appdata`, say): its authorization is not this Mintfixed's.
+pub fn points_elsewhere(installation: &DRGInstallation, data_dir: &Path) -> bool {
+    read_bootstrap(&installation.binaries_directory()).is_some()
+        && !points_to(installation, &storage_dir(data_dir, installation))
 }
 
 /// Whether the installed copy for `entry` is on disk (it can vanish, or be held aside).
-pub fn copy_present(installation: &DRGInstallation, entry: &Entry) -> bool {
-    dir_of(installation).join(&entry.name).is_file()
+pub fn copy_present(installation: &DRGInstallation, data_dir: &Path, entry: &Entry) -> bool {
+    storage_dir(data_dir, installation)
+        .join(&entry.name)
+        .is_file()
 }
 
-/// What an install leaves in `mint_native/`, allowlist first, for the install tracker.
+/// What an install leaves behind, pointer first, for the install tracker.
 pub fn installed_files(bin: &Path) -> Vec<PathBuf> {
-    let dir = bin.join(DIR);
-    let mut out = vec![dir.join(MANIFEST)];
-    out.extend(
-        read_allowlist(&dir)
-            .unwrap_or_default()
-            .into_iter()
-            .map(|e| dir.join(e.name)),
-    );
+    let mut out = vec![bin.join(BOOTSTRAP)];
+    if let Some(Ok(b)) = read_bootstrap(bin) {
+        let dir = PathBuf::from(b.storage);
+        out.push(dir.join(MANIFEST));
+        out.extend(
+            read_allowlist(&dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|e| dir.join(e.name)),
+        );
+    }
     out
 }
 
@@ -455,8 +616,12 @@ pub use mint_lib::native_manifest::{Session, StatusRow};
 
 /// What the hook recorded for the latest game session, step by step. `None` without a status
 /// file in the current format.
-pub fn load_status(installation: &DRGInstallation) -> Option<(Session, Vec<StatusRow>)> {
-    manifest::parse_status(&std::fs::read_to_string(dir_of(installation).join(STATUS)).ok()?)
+pub fn load_status(
+    installation: &DRGInstallation,
+    data_dir: &Path,
+) -> Option<(Session, Vec<StatusRow>)> {
+    let path = storage_dir(data_dir, installation).join(STATUS);
+    manifest::parse_status(&std::fs::read_to_string(path).ok()?)
 }
 
 /// The status row that describes `entry` as installed now: same file (by name identity) AND the
@@ -483,9 +648,16 @@ pub struct Pruned {
 /// list) only delays cleanup; it never keeps a DLL authorized.
 pub fn prune(
     installation: &DRGInstallation,
+    data_dir: &Path,
     trusted: &BTreeMap<String, String>,
 ) -> Result<Pruned, IntegrationError> {
-    let dir = dir_of(installation);
+    let dir = storage_dir(data_dir, installation);
+    // A pointer into another application data folder was authorized under trust this Mintfixed
+    // cannot see: a trust change here withdraws it rather than leave it running.
+    if points_elsewhere(installation, data_dir) {
+        remove_if_present(&bootstrap_path(installation))?;
+        warn!("native mods: authorization from another application data folder withdrawn");
+    }
     let (keep, drop): (Vec<_>, Option<Vec<String>>) = match read_allowlist(&dir) {
         Ok(entries) => {
             let (keep, drop): (Vec<_>, Vec<_>) = entries
@@ -507,6 +679,9 @@ pub fn prune(
     // Authorization first: once this lands, nothing dropped can run, whatever happens next.
     if keep.is_empty() {
         remove_if_present(&dir.join(MANIFEST))?;
+        if points_to(installation, &dir) {
+            remove_if_present(&bootstrap_path(installation))?;
+        }
     } else {
         write_atomic(&dir.join(MANIFEST), &manifest::render(&keep))?;
     }
@@ -558,19 +733,30 @@ mod tests {
     struct Game {
         tmp: tempfile::TempDir,
         installation: DRGInstallation,
+        /// Mintfixed's application data folder.
+        data: PathBuf,
+        /// The installation's storage folder in it.
         dir: PathBuf,
+    }
+
+    fn installation_at(root: PathBuf) -> DRGInstallation {
+        let installation = DRGInstallation {
+            root,
+            installation_type: DRGInstallationType::Steam,
+        };
+        fs::create_dir_all(installation.binaries_directory()).unwrap();
+        installation
     }
 
     fn game() -> Game {
         let tmp = tempfile::tempdir().unwrap();
-        let installation = DRGInstallation {
-            root: tmp.path().join("FSD"),
-            installation_type: DRGInstallationType::Steam,
-        };
-        let dir = installation.binaries_directory().join(DIR);
+        let installation = installation_at(tmp.path().join("FSD"));
+        let data = tmp.path().join("appdata");
+        let dir = storage_dir(&data, &installation);
         Game {
             tmp,
             installation,
+            data,
             dir,
         }
     }
@@ -591,7 +777,16 @@ mod tests {
                 .collect()
         }
         fn publish(&self, mods: &[NativeFile]) -> Result<(), IntegrationError> {
-            publish_checked(&self.installation, mods, &Mutex::new(None))
+            publish_checked(
+                &self.installation,
+                Some(&self.data),
+                mods,
+                &Mutex::new(None),
+            )
+        }
+        /// The game's pointer authorizes this storage folder: the hook would load from it.
+        fn authorized(&self) -> bool {
+            points_to(&self.installation, &self.dir)
         }
     }
 
@@ -613,6 +808,118 @@ mod tests {
         assert!(native(r"D:\dev\C#\mod\x64\Release\mod.dll"));
         assert!(native("https://example.com/mod.dll?x=1#y"));
         assert!(!native("C:/m/a.dll.zip"));
+    }
+
+    #[test]
+    fn the_game_pointer_is_the_commit_and_names_this_storage() {
+        let g = game();
+        let a = g.file("a.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&a)).unwrap();
+        assert!(g.authorized());
+        let text = fs::read_to_string(g.installation.binaries_directory().join(BOOTSTRAP)).unwrap();
+        let b = manifest::parse_bootstrap(&text).unwrap();
+        assert_eq!(b.install_id, installation_id(&g.installation));
+        assert_eq!(
+            fs::read_to_string(g.dir.join(INSTALL_ID)).unwrap().trim(),
+            b.install_id
+        );
+        // Nothing of it is in the game folder but the pointer.
+        assert!(
+            !g.installation
+                .binaries_directory()
+                .join("mintmod_a.dll")
+                .exists()
+        );
+        assert_eq!(
+            installed_files(&g.installation.binaries_directory()).len(),
+            3
+        );
+
+        // `disable` needs no application data folder, and takes authorization away at once.
+        disable(&g.installation).unwrap();
+        assert!(!g.authorized());
+        assert!(installed(&g.installation, &g.data).is_empty());
+
+        // Removing every mod leaves nothing of this installation in the data folder.
+        g.publish(&[]).unwrap();
+        assert!(!g.dir.exists());
+        // Without a data folder only an empty set can be published.
+        assert!(publish_checked(&g.installation, None, &[], &Mutex::new(None)).is_ok());
+        assert!(publish_checked(&g.installation, None, &[a], &Mutex::new(None)).is_err());
+    }
+
+    #[test]
+    fn installations_sharing_a_data_folder_stay_apart() {
+        let g = game();
+        let other = installation_at(g.tmp.path().join("FSD2"));
+        let a = g.file("a.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&a)).unwrap();
+        publish_checked(&other, Some(&g.data), &[], &Mutex::new(None)).unwrap();
+        assert_ne!(storage_dir(&g.data, &other), g.dir);
+        assert!(
+            g.authorized(),
+            "the other installation's install leaves this one alone"
+        );
+        assert!(!points_to(&other, &storage_dir(&g.data, &other)));
+    }
+
+    #[test]
+    fn a_data_folder_move_withdraws_every_pointer_first() {
+        let g = game();
+        let a = g.file("a.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&a)).unwrap();
+        // A pointer for an id this data folder does not hold is not touched.
+        let stranger = installation_at(g.tmp.path().join("FSD3"));
+        let pointer = Bootstrap {
+            install_id: installation_id(&stranger),
+            storage: "elsewhere".into(),
+        };
+        let stranger_pointer = stranger.binaries_directory().join(BOOTSTRAP);
+        fs::write(&stranger_pointer, manifest::render_bootstrap(&pointer)).unwrap();
+
+        withdraw_all(&g.data).unwrap();
+        assert!(!g.installation.binaries_directory().join(BOOTSTRAP).exists());
+        assert!(!g.dir.join(MANIFEST).exists());
+        assert!(
+            g.dir.join("mintmod_a.dll").exists(),
+            "copies move with the data"
+        );
+        assert!(stranger_pointer.exists());
+        // No data folder yet: nothing to withdraw.
+        withdraw_all(&g.tmp.path().join("none")).unwrap();
+    }
+
+    #[test]
+    fn a_revoke_withdraws_a_pointer_into_another_data_folder() {
+        let g = game();
+        let a = g.file("a.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&a)).unwrap();
+        let other_data = g.tmp.path().join("other-appdata");
+        assert!(points_elsewhere(&g.installation, &other_data));
+        prune(&g.installation, &other_data, &BTreeMap::new()).unwrap();
+        assert!(!g.authorized());
+    }
+
+    #[test]
+    fn an_earlier_builds_game_folder_storage_is_cleaned_up() {
+        let g = game();
+        let legacy = g.installation.binaries_directory().join(LEGACY_DIR);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("mintmod_old.dll"), "old").unwrap();
+        fs::write(legacy.join("mintmod_old.dll.revoked"), "old").unwrap();
+        fs::write(legacy.join("mintmod_foreign.dll"), "not ours").unwrap();
+        fs::write(legacy.join(OWNED), "mintmod_old.dll\n").unwrap();
+        fs::write(legacy.join(MANIFEST), "anything").unwrap();
+        disable(&g.installation).unwrap();
+        assert!(!legacy.join(MANIFEST).exists(), "never loadable again");
+        g.publish(&[]).unwrap();
+        assert!(!legacy.join("mintmod_old.dll").exists());
+        assert!(!legacy.join("mintmod_old.dll.revoked").exists());
+        assert!(!legacy.join(OWNED).exists());
+        assert!(
+            legacy.join("mintmod_foreign.dll").exists(),
+            "not on its list"
+        );
     }
 
     #[test]
@@ -679,6 +986,7 @@ mod tests {
             assert!(g.publish(std::slice::from_ref(&b)).is_err(), "{name}");
             assert_eq!(fs::read(g.dir.join(name)).unwrap(), bytes);
             assert!(!g.dir.join(MANIFEST).exists());
+            assert!(!g.authorized());
             assert!(!read_owned(&g.dir).unwrap().contains_key(&name_key(name)));
             fs::remove_file(g.dir.join(name)).unwrap();
         }
@@ -689,6 +997,7 @@ mod tests {
         g.publish(&[]).unwrap();
         assert!(!g.dir.join("mintmod_a.dll").exists());
         assert!(!g.dir.join(MANIFEST).exists());
+        assert!(!g.authorized());
         assert!(!g.dir.join(OWNED).exists());
         assert!(g.dir.join("mintmod_b.dll").exists());
         assert!(g.dir.join("a").exists());
@@ -701,6 +1010,7 @@ mod tests {
         a.2 = sha256_file(&g.file("other.dll", b"MZ reviewed").1).unwrap();
         assert!(g.publish(&[a]).is_err());
         assert!(!g.dir.join(MANIFEST).exists());
+        assert!(!g.authorized());
         assert!(!g.dir.join("mintmod_a.dll").exists());
     }
 
@@ -717,6 +1027,7 @@ mod tests {
         gone.0 = "gone".into();
         assert!(g.publish(&[b.clone(), gone]).is_err());
         assert!(!g.dir.join(MANIFEST).exists());
+        assert!(!g.authorized());
         assert!(
             g.dir.join("mintmod_b.dll").exists(),
             "copied before the failure"
@@ -725,7 +1036,10 @@ mod tests {
         // Interrupted: disabled at the start, the process died before publish.
         g.publish(std::slice::from_ref(&a)).unwrap();
         disable(&g.installation).unwrap();
-        assert!(!g.dir.join(MANIFEST).exists());
+        assert!(
+            !g.authorized(),
+            "the pointer is gone; the allowlist alone loads nothing"
+        );
         // The next install still knows every copy MINT placed and removes the stale ones.
         g.publish(&[]).unwrap();
         assert!(!g.dir.join("mintmod_a.dll").exists());
@@ -737,10 +1051,25 @@ mod tests {
         let g = game();
         let a = g.file("a.dll", b"MZ a");
         let live = Mutex::new(Some(BTreeMap::new())); // revoked after the install started
-        assert!(publish_checked(&g.installation, std::slice::from_ref(&a), &live).is_err());
+        assert!(
+            publish_checked(
+                &g.installation,
+                Some(&g.data),
+                std::slice::from_ref(&a),
+                &live
+            )
+            .is_err()
+        );
         assert!(!g.dir.join(MANIFEST).exists());
+        assert!(!g.authorized());
         *live.lock().unwrap() = Some(trust(&[&a]));
-        publish_checked(&g.installation, std::slice::from_ref(&a), &live).unwrap();
+        publish_checked(
+            &g.installation,
+            Some(&g.data),
+            std::slice::from_ref(&a),
+            &live,
+        )
+        .unwrap();
         assert_eq!(g.allowed(), ["mintmod_a.dll"]);
     }
 
@@ -750,19 +1079,23 @@ mod tests {
         let (a, b) = (g.file("a.dll", b"MZ a"), g.file("b.dll", b"MZ b"));
         g.publish(&[a.clone(), b.clone()]).unwrap();
         let mut trusted = trust(&[&a, &b]);
-        assert_eq!(prune(&g.installation, &trusted).unwrap(), Pruned::default());
+        assert_eq!(
+            prune(&g.installation, &g.data, &trusted).unwrap(),
+            Pruned::default()
+        );
         trusted.remove(&a.0);
         let one = Pruned {
             dropped: 1,
             locked: 0,
         };
-        assert_eq!(prune(&g.installation, &trusted).unwrap(), one);
+        assert_eq!(prune(&g.installation, &g.data, &trusted).unwrap(), one);
         assert!(!g.dir.join("mintmod_a.dll").exists());
         assert_eq!(g.allowed(), ["mintmod_b.dll"]);
         // A hash that no longer matches is dropped too.
         trusted.insert(b.0.clone(), "changed".into());
-        assert_eq!(prune(&g.installation, &trusted).unwrap(), one);
+        assert_eq!(prune(&g.installation, &g.data, &trusted).unwrap(), one);
         assert!(!g.dir.join(MANIFEST).exists());
+        assert!(!g.authorized());
 
         // A `.revoked` file is deleted only when an ownership record says Mintfixed made it.
         fs::create_dir_all(&g.dir).unwrap();
@@ -783,7 +1116,7 @@ mod tests {
         for d in [copy.clone(), g.dir.join("mintmod_a.dll.revoked")] {
             fs::create_dir_all(d.join("held")).unwrap();
         }
-        let pruned = prune(&g.installation, &BTreeMap::new()).unwrap();
+        let pruned = prune(&g.installation, &g.data, &BTreeMap::new()).unwrap();
         assert_eq!(
             pruned,
             Pruned {
@@ -810,7 +1143,7 @@ mod tests {
         let copy = g.dir.join("mintmod_a.dll");
         fs::remove_file(&copy).unwrap();
         fs::create_dir(&copy).unwrap();
-        let pruned = prune(&g.installation, &BTreeMap::new()).unwrap();
+        let pruned = prune(&g.installation, &g.data, &BTreeMap::new()).unwrap();
         assert_eq!(pruned.locked, 1);
         let aside = g.dir.join("mintmod_a.dll.revoked");
         assert!(aside.is_dir() && !copy.exists());
@@ -869,10 +1202,11 @@ mod tests {
             ),
         )
         .unwrap();
-        assert!(installed(&g.installation).is_empty());
-        let pruned = prune(&g.installation, &trust(&[&a])).unwrap();
+        assert!(installed(&g.installation, &g.data).is_empty());
+        let pruned = prune(&g.installation, &g.data, &trust(&[&a])).unwrap();
         assert_eq!(pruned.dropped, 1);
         assert!(!g.dir.join(MANIFEST).exists());
+        assert!(!g.authorized());
         assert!(!g.dir.join("mintmod_a.dll").exists(), "owned, so removed");
         assert!(outside.exists());
     }

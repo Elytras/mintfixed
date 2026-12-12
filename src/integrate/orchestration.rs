@@ -61,6 +61,7 @@ pub(crate) fn integrate_with_report<P: AsRef<Path>>(
     // Read now: `config` is moved into the pak's meta further down.
     #[cfg(feature = "hook")]
     let bundled_crash_reporter = config.bundled_crash_reporter;
+    let native_data_dir = config.native_data_dir.clone();
     let (bitfix_patches, mods): (Vec<_>, Vec<_>) = mods
         .into_iter()
         .partition(|(info, _)| crate::bitfix::is_patch(info));
@@ -270,7 +271,7 @@ pub(crate) fn integrate_with_report<P: AsRef<Path>>(
                 &mods,
                 &mintfixed_crash_vanilla_pak,
                 &path_mod_pak,
-                &native_files,
+                (&native_files, native_data_dir.as_deref()),
                 InstallAttribution {
                     prepared: None,
                     ownership: None,
@@ -611,7 +612,7 @@ pub(crate) fn integrate_with_report<P: AsRef<Path>>(
             &mods,
             &mintfixed_crash_vanilla_pak,
             &path_mod_pak,
-            &native_files,
+            (&native_files, native_data_dir.as_deref()),
             InstallAttribution {
                 prepared: None,
                 ownership: None,
@@ -806,7 +807,7 @@ pub(crate) fn integrate_with_report<P: AsRef<Path>>(
         &mods,
         &mintfixed_crash_vanilla_pak,
         &path_mod_pak,
-        &native_files,
+        (&native_files, native_data_dir.as_deref()),
         InstallAttribution {
             prepared: Some(&crash_indexes),
             ownership: Some(&ownership),
@@ -830,7 +831,7 @@ fn finish_install(
     mods: &[(ModInfo, PathBuf)],
     mintfixed_crash_vanilla_pak: &Path,
     path_mod_pak: &Path,
-    native_files: &[crate::native_mods::NativeFile],
+    (native_files, native_data_dir): (&[crate::native_mods::NativeFile], Option<&Path>),
     attribution: InstallAttribution<'_>,
     mut report: crate::installation::report::InstallReport,
 ) -> Result<crate::installation::report::InstallReport, IntegrationError> {
@@ -906,6 +907,6 @@ fn finish_install(
     }
     // Last: the pak (whose meta lists these DLLs) and the crash context are in place. Only now
     // may the hook run them.
-    crate::native_mods::publish(installation, native_files)?;
+    crate::native_mods::publish(installation, native_data_dir, native_files)?;
     Ok(report)
 }

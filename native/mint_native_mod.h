@@ -75,8 +75,8 @@ typedef struct MintApi {
     void (*log)(MintMod* mod, int32_t level, const char* message);
     /* The mod's name: its DLL's file name without .dll (MINT installs it as mintmod_<name>.dll). */
     const char* (*mod_name)(MintMod* mod);
-    /* This mod's own folder for config and data (Binaries/Win64/mint_native/<name>/), created on
-     * first call and kept across reinstalls. */
+    /* This mod's own folder for config and data (<app data>/native_mods/data/<name>/, shared by
+     * every installation), created on first call and kept across reinstalls. */
     const char* (*data_dir)(MintMod* mod);
 } MintApi;
 

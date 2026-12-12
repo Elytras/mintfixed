@@ -1,11 +1,25 @@
 //! The native (DLL) mod manifest shared by the integrator and the hook, so both read and
 //! validate it with one rule. See `docs/native_mods.md`.
 //!
-//! `mint_native/mint_installed.txt` is the hook's execution allowlist: a header line, then one
+//! `mint_installed.txt`, in the installation's storage folder (see `DIR`), is the hook's execution allowlist: a header line, then one
 //! `sha256<TAB>installed name<TAB>source path` line per DLL in load order. The hook loads nothing
 //! unless the whole file parses; the integrator always replaces it atomically.
 
-pub const DIR: &str = "mint_native";
+/// Native mod storage lives in Mintfixed's application data, never in the game folder:
+/// `<data_dir>/native_mods/<installation id>/` holds one DRG installation's copies, allowlist,
+/// ownership list, load status and `INSTALL_ID`; `<data_dir>/native_mods/data/<mod>/` is each
+/// mod's own folder, shared by every installation.
+pub const DIR: &str = "native_mods";
+pub const DATA_DIR: &str = "data";
+/// In a storage folder: the installation id, so the hook can tell it is the right one.
+pub const INSTALL_ID: &str = "install.txt";
+/// The game folder's pointer to its storage, in `Binaries/Win64/`. It is what authorizes native
+/// loading at all: install and uninstall remove it first, install writes it last.
+pub const BOOTSTRAP: &str = "mint_native.txt";
+pub const BOOTSTRAP_HEADER: &str = "mint-native-bootstrap 1";
+/// Where the storage of earlier development builds lived (`Binaries/Win64/mint_native/`). Never
+/// read by the hook; installs remove what Mintfixed left there.
+pub const LEGACY_DIR: &str = "mint_native";
 /// The execution allowlist the hook reads.
 pub const MANIFEST: &str = "mint_installed.txt";
 /// Written by the hook at each game start, rewritten whole (atomically) at every step of every
@@ -19,13 +33,13 @@ pub const HEADER: &str = "mint-native-manifest 1";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub sha256: String,
-    /// The installed file name inside `mint_native/`.
+    /// The installed file name inside the storage folder.
     pub name: String,
     /// The profile path the user trusted (the trust key). Never empty.
     pub source: String,
 }
 
-/// A file name that stays inside `mint_native/` and means the same file on every OS: one plain
+/// A file name that stays inside the storage folder and means the same file on every OS: one plain
 /// `mintmod_*.dll` name, no separators, drive or stream (`:`), no character Windows refuses or
 /// rewrites, no trailing dot or space, and no reserved device name (CON, NUL, COM1, ...).
 /// Pure string checks, so Linux and Windows agree.
@@ -61,7 +75,7 @@ fn is_reserved_device(name: &str) -> bool {
         })
 }
 
-/// The identity of an installed name: two names with the same key are one file in `mint_native/`.
+/// The identity of an installed name: two names with the same key are one file in the storage folder.
 /// The game folder is Windows' (NTFS, or Wine's case-insensitive lookup under Proton), so names
 /// compare case-insensitively on every OS, the way NTFS does: each character's simple uppercase,
 /// not full case folding (so `ß` stays `ß`, as NTFS keeps it). Every place that compares installed
@@ -280,6 +294,56 @@ pub fn parse_status(text: &str) -> Option<(Session, Vec<StatusRow>)> {
     Some((session, rows))
 }
 
+/// The game folder's pointer: which installation, and its storage folder as an absolute path.
+/// On Linux the integrator writes the Unix path, which the hook under Wine/Proton converts itself.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bootstrap {
+    pub install_id: String,
+    pub storage: String,
+}
+
+/// A 16-hex-digit id, as `installation_id` makes.
+pub fn is_install_id(id: &str) -> bool {
+    id.len() == 16 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn render_bootstrap(b: &Bootstrap) -> String {
+    format!(
+        "{BOOTSTRAP_HEADER}\nid\t{}\nstorage\t{}\n",
+        b.install_id, b.storage
+    )
+}
+
+/// The whole pointer or an error: the hook loads nothing from a pointer it cannot read whole.
+pub fn parse_bootstrap(text: &str) -> Result<Bootstrap, String> {
+    let mut lines = text.lines();
+    if lines.next() != Some(BOOTSTRAP_HEADER) {
+        return Err("missing or unknown header".into());
+    }
+    let mut field = |key: &str| {
+        lines
+            .next()
+            .and_then(|l| l.strip_prefix(key)?.strip_prefix('\t'))
+            .map(str::to_owned)
+            .ok_or_else(|| format!("missing {key}"))
+    };
+    let install_id = field("id")?;
+    let storage = field("storage")?;
+    if !is_install_id(&install_id) {
+        return Err("bad installation id".into());
+    }
+    if storage.is_empty() || storage.contains(['\0', '\t']) {
+        return Err("bad storage path".into());
+    }
+    if lines.any(|l| !l.is_empty()) {
+        return Err("unexpected trailing lines".into());
+    }
+    Ok(Bootstrap {
+        install_id,
+        storage,
+    })
+}
+
 pub fn render(entries: &[Entry]) -> String {
     let mut out = String::from(HEADER);
     for e in entries {
@@ -333,6 +397,30 @@ mod tests {
         }
         assert!(!is_reserved_device("mintmod_con.dll"));
         assert!(!is_reserved_device("console.dll"));
+    }
+
+    #[test]
+    fn bootstrap_parses_whole_or_not_at_all() {
+        let b = Bootstrap {
+            install_id: "0123456789abcdef".into(),
+            storage: r"C:\Users\me\AppData\Roaming\mint\data\native_mods\0123456789abcdef".into(),
+        };
+        assert_eq!(parse_bootstrap(&render_bootstrap(&b)).unwrap(), b);
+        let unix = Bootstrap {
+            storage: "/home/me/.local/share/mint/native_mods/0123456789abcdef".into(),
+            ..b.clone()
+        };
+        assert_eq!(parse_bootstrap(&render_bootstrap(&unix)).unwrap(), unix);
+        for bad in [
+            String::new(),
+            "id\t0123456789abcdef\nstorage\tC:\\x\n".to_string(),
+            format!("{BOOTSTRAP_HEADER}\nid\tXYZ\nstorage\tC:\\x\n"),
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\n"),
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\t\n"),
+            format!("{}extra\n", render_bootstrap(&b)),
+        ] {
+            assert!(parse_bootstrap(&bad).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

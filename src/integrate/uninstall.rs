@@ -8,7 +8,12 @@ use super::*;
 /// Modio IDs anyway, with just a little more effort we can make the 'uninstall' button work as an
 /// 'install' button for the official integration. Best anti-feature ever.
 #[tracing::instrument(level = "debug", skip(path_pak))]
-pub fn uninstall<P: AsRef<Path>>(path_pak: P, modio_mods: HashSet<u32>) -> Result<(), Whatever> {
+/// `data_dir` is Mintfixed's application data folder, where native mod storage lives.
+pub fn uninstall<P: AsRef<Path>>(
+    path_pak: P,
+    modio_mods: HashSet<u32>,
+    data_dir: &Path,
+) -> Result<(), Whatever> {
     let installation = DRGInstallation::from_pak_path(path_pak)
         .whatever_context("failed to get DRG installation")?;
     // Before anything else changes: no native DLL may stay authorized once its pak and lobby
@@ -44,7 +49,7 @@ pub fn uninstall<P: AsRef<Path>>(path_pak: P, modio_mods: HashSet<u32>) -> Resul
     crate::bitfix::disable(&installation).whatever_context("failed to disable bitfix")?;
     // Physical cleanup only: authorization is already gone, so a DLL the running game still holds
     // stays recorded for the next cleanup but can never load.
-    crate::native_mods::publish(&installation, &[])
+    crate::native_mods::publish(&installation, Some(data_dir), &[])
         .whatever_context("failed to remove native mod copies (they can no longer load)")?;
     uninstall_modio(&installation, modio_mods).ok();
     Ok(())

@@ -66,20 +66,22 @@ install again.
    confirmation step: there the trust given in the app alone decides.)
 4. **Integration** is ordered so that no DLL can run with a pak or lobby meta that does not list
    it:
-   - First, before the pak or anything else changes, it removes `mint_native/mint_installed.txt`,
-     the hook's execution allowlist. From here until the end, no native mod loads.
+   - First, before the pak or anything else changes, it removes the game-folder pointer
+     `Binaries/Win64/mint_native.txt`, without which the hook loads nothing (see *Where the files
+     live*). From here until the end, no native mod loads.
    - Untrusted DLLs are skipped with a warning in the install report. Trusted ones are listed in
      the pak's meta (as Sandbox), so the lobby is tagged `[MODDED]` and other players see them.
    - Last, once `mods_P.pak` (written or kept unchanged) and the crash context are in place, it
-     copies each trusted, enabled DLL into `FSD/Binaries/Win64/mint_native/` as
+     copies each trusted, enabled DLL into this installation's storage folder as
      `mintmod_<name>.dll` (so it can never take the name of a system or engine DLL), re-hashes
      each copy and refuses any that differs from the hash the user trusted, checks the trust again
-     against what the app holds now (a revoke during the install fails it), and only then writes
-     the allowlist, atomically (temporary file, then rename).
+     against what the app holds now (a revoke during the install fails it), writes the allowlist
+     `mint_installed.txt` there, and only then writes the pointer. Both are written atomically
+     (temporary file, then rename).
 
    Every fallible step of that last phase (ownership records, copies, their verification, removal
-   of stale copies and its bookkeeping) runs before the allowlist write, which is the one commit
-   point: an install that reports an error never leaves native loading on, and nothing after the
+   of stale copies and its bookkeeping, the allowlist) runs before the pointer write, which is the
+   one commit point: an install that reports an error never leaves native loading on, and nothing after the
    commit can fail. A failed, cancelled or interrupted install therefore leaves native loading off
    rather than an old DLL set beside new metadata.
 
@@ -91,7 +93,7 @@ install again.
    case-insensitively the way NTFS does (simple Unicode uppercase), on Windows and Linux alike,
    for duplicates, ownership, collisions, revocation, cleanup and loader status.
 
-   **Uninstall** first removes the allowlist, before the pak, hook, Bitfix or anything else
+   **Uninstall** first removes the pointer, before the pak, hook, Bitfix or anything else
    changes; if that fails, nothing is touched. Only then does it remove the rest and, last, MINT's
    own copies. A copy the running game holds stays recorded for later cleanup but can no longer
    load. The trust records and the installed DLL set are part of the install
@@ -119,22 +121,58 @@ install again.
    - parses the PE export table **from the file bytes** and refuses it unless it exports
      `mint_mod_api_version` and `mint_mod_load`;
    - `LoadLibraryExW`s it with its imports resolved from System32 and the game's folder only (not
-     `mint_native/`, the working directory or `PATH`, which nobody hashed): link the CRT statically
+     the storage folder, the working directory or `PATH`, which nobody hashed): link the CRT statically
      (`/MT`) and ship one DLL. `DllMain` runs here;
    - calls `mint_mod_api_version()` and, for a different major version, stops: `mint_mod_load` is
      not called, but the DLL stays mapped;
    - calls `mint_mod_load(api, mod)`. A non-zero return is logged and the mod is not unloaded at
      exit; the DLL stays mapped.
 
-   Each step goes to `mint_hook.log` and to `mint_native/mint_load_status.txt`, **before** it is
+   Each step goes to `mint_hook.log` and to the storage folder's `mint_load_status.txt`, **before** it is
    taken, so a DLL that crashes or hangs the game leaves the step it stopped at (format below).
 7. **Exit.** When `WinMain` returns, the hook calls each loaded mod's optional `mint_mod_unload()`.
+
+## Where the files live
+
+Nothing executable goes into the game folder. Each DRG installation gets its own storage folder
+in MINT's application data, `<data_dir>/native_mods/<install id>/` (the id is derived from the
+installation's absolute path, so two installations sharing one data folder never share
+authorization or ownership). It holds the copies, the allowlist `mint_installed.txt`, the
+ownership list `mint_owned.txt`, the loader status, `install.txt` (the id) and `game.txt` (the
+game folder it serves). Per-mod config is shared by every installation:
+`<data_dir>/native_mods/data/<name>/`.
+
+The game folder gets one file, `Binaries/Win64/mint_native.txt`:
+
+```
+mint-native-bootstrap 1
+id<TAB><install id>
+storage<TAB><absolute path of the storage folder>
+```
+
+It is the commit point of an install and the only way the hook finds anything. The hook loads
+nothing unless the pointer parses whole, the folder it names exists and that folder's
+`install.txt` holds the same id. There is no fallback location. Under Proton/Wine a Linux path is
+converted to its Windows form with `wine_get_dos_file_name`.
+
+- **Launching from Steam** works the same as from MINT: the hook reads the pointer, wherever the
+  game is started from.
+- **`--appdata` or a different data folder**: installing from there writes its own storage and
+  repoints the game. The tab says when the game's native mods were installed from another data
+  folder.
+- **Moving or resetting the application data folder** first withdraws authorization from every
+  installation it serves: each pointer that names it is removed and each allowlist deleted. If
+  that fails, the move does not start and the error is recorded. Afterwards no native mod loads
+  until the user runs Install again.
+- **Earlier development builds** kept everything in `Binaries/Win64/mint_native/`. The next
+  install or uninstall removes the old allowlist there first, then (best effort) only the
+  files that build's ownership list names, then the lists and the folder.
 
 ## Diagnostics
 
 ### Loader status
 
-`mint_native/mint_load_status.txt` belongs to one game session. The hook rewrites it whole
+`mint_load_status.txt`, in the storage folder, belongs to one game session. The hook rewrites it whole
 (temporary file, then rename) at every step, so it always holds that session's latest state:
 
 ```
@@ -204,7 +242,7 @@ Exports a mod provides:
 |---|---|
 | `log(mod, level, msg)` | into `mint_hook.log`, tagged with the mod's name; any thread |
 | `mod_name(mod)` | the DLL's own name, without the `mintmod_` prefix and `.dll` |
-| `data_dir(mod)` | per-mod config/data folder `mint_native/<name>/`, created on first call, kept across reinstalls |
+| `data_dir(mod)` | per-mod config/data folder `<data_dir>/native_mods/data/<name>/`, shared by every installation, created on first call, kept across reinstalls |
 
 That is the whole table. A mod that wants ticks, hooks or object lookup brings them itself.
 

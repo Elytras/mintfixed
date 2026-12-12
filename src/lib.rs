@@ -152,7 +152,8 @@ async fn resolve_selection_and_integrate<P: AsRef<Path>>(
     let paths = state.store.fetch_mods_ordered(&urls, update, None).await?;
 
     use state::installation_state::{Fingerprint, Record, persist};
-    let config = state.config.deref().into();
+    let mut config: mint_lib::mod_info::MetaConfig = state.config.deref().into();
+    config.native_data_dir = Some(state.dirs.data_dir.clone());
     let fingerprint = Fingerprint::capture(game_path.as_ref(), &config, &entries, |spec| {
         mods.get(spec).map(|info| info.resolution.url.0.clone())
     });

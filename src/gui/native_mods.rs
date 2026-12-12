@@ -440,6 +440,7 @@ impl App {
             )));
             return;
         }
+        let data_dir = self.state.dirs.data_dir.clone();
         let pruned = crate::native_mods::with_live_trust(|live| {
             *live = Some(config.native_mods_trusted.clone());
             let Some(pak) = config.drg_pak_path.as_ref() else {
@@ -448,7 +449,7 @@ impl App {
             mint_lib::DRGInstallation::from_pak_path(pak)
                 .map_err(|e| e.to_string())
                 .and_then(|installation| {
-                    crate::native_mods::prune(&installation, &config.native_mods_trusted)
+                    crate::native_mods::prune(&installation, &data_dir, &config.native_mods_trusted)
                         .map_err(|e| e.to_string())
                 })
         });
@@ -525,13 +526,17 @@ impl App {
             .drg_pak_path
             .as_deref()
             .and_then(|pak| mint_lib::DRGInstallation::from_pak_path(pak).ok());
+        let data_dir = self.state.dirs.data_dir.clone();
         let installed = installation
             .as_ref()
-            .map(crate::native_mods::installed)
+            .map(|i| crate::native_mods::installed(i, &data_dir))
             .unwrap_or_default();
         let status = installation
             .as_ref()
-            .and_then(crate::native_mods::load_status);
+            .and_then(|i| crate::native_mods::load_status(i, &data_dir));
+        let elsewhere = installation
+            .as_ref()
+            .is_some_and(|i| crate::native_mods::points_elsewhere(i, &data_dir));
         let (mut add, mut revoke_all) = (false, false);
         let mut review = None;
         let mut toggle = None;
@@ -589,6 +594,12 @@ impl App {
                     ui.weak("Trust cannot change while an installation or cache update runs.");
                 }
             });
+            if elsewhere {
+                ui.colored_label(
+                    ui.visuals().warn_fg_color,
+                    "The game's native mods were installed from another application data folder. Install from here to replace them.",
+                );
+            }
             ui.add_space(4.0);
             egui::ScrollArea::vertical()
                 .id_salt("mintfixed_native_mods_page")
@@ -659,7 +670,7 @@ impl App {
                                 })
                                 .on_hover_text("Whether the game's allowlist (written by the last Install) lets it load at the next game start.");
                                 if let (Some(e), Some(installation)) = (entry, &installation) {
-                                    ui.weak(if crate::native_mods::copy_present(installation, e) {
+                                    ui.weak(if crate::native_mods::copy_present(installation, &data_dir, e) {
                                         "Copy present"
                                     } else {
                                         "Copy missing"

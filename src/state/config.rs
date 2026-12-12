@@ -263,6 +263,7 @@ impl From<&VersionAnnotatedConfig> for MetaConfig {
             bitfix_enabled: value.bitfix_enabled,
             native_mods_trusted: value.native_mods_trusted.clone(),
             native_mods_approved: None,
+            native_data_dir: None,
         }
     }
 }
