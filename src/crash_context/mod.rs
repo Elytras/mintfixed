@@ -427,11 +427,9 @@ mod crash_context_tests {
             "installed_mods": [],
             "native_mods": [{"name": "a.dll", "sha256": "ab"}]
         });
-        let native = [(
-            r"C:\Users\me\mods\a.dll".to_string(),
-            PathBuf::from(r"C:\Users\me\mods\a.dll"),
-            "ab".to_string(),
-        )];
+        // A native path for the OS the test runs on: `file_name` splits only on its own separator.
+        let source = temp.path().join("Users").join("me").join("a.dll");
+        let native = [(source.display().to_string(), source, "ab".to_string())];
         fs::write(&latest, serde_json::to_vec(&json).unwrap()).unwrap();
         assert!(can_reuse_installed_context(&latest, &merged, &[], &native));
         // A changed native set is a new context; no user path is ever written.
