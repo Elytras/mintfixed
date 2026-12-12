@@ -13,6 +13,12 @@ This document is the design of mintfixed's native mod support and the guide for 
 C header is [`native/mint_native_mod.h`](../native/mint_native_mod.h); a minimal mod is
 [`native/example/`](../native/example/).
 
+## Not for piracy
+
+Mintfixed does not support piracy, unauthorized DLC unlocking or any other circumvention of game
+ownership, entitlement or platform licensing checks, and native mod support is not meant to carry
+any. Trusting a DLL only records that you reviewed that file; it never overrides anything else.
+
 ## What MINT does and does not do
 
 MINT does not inject arbitrary DLLs. A native mod is a DLL that **exports a defined, versioned entry

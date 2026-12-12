@@ -53,6 +53,8 @@ Mintfixed lets you download, organize, and install mods independently of Deep Ro
   a DLL's `DllMain` before that check can ask its version, and any native mod can crash or hang the
   game's start. Design and author guide: [docs/native_mods.md](docs/native_mods.md); example:
   [native/example](native/example).
+- Mintfixed does not support piracy, unauthorized DLC unlocking or any other circumvention of game
+  ownership, entitlement or platform licensing checks, through native mods or otherwise.
 
 ### Performance & usability
 
