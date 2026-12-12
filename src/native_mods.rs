@@ -9,8 +9,13 @@
 //! - `mint_installed.txt`, the hook's execution allowlist (format in `mint_lib::native_manifest`).
 //!   It is removed before an install touches anything and published atomically at its end, so an
 //!   interrupted or failed install leaves nothing loadable. A revoke rewrites it first.
-//! - `mint_owned.txt`, the copies MINT placed and must clean up. A copy that cannot be deleted yet
-//!   (the game holds it) stays owned but is no longer allowed to run.
+//! - `mint_owned.txt`, the files Mintfixed created and must clean up, and the only thing that
+//!   gives it the right to delete one. A file it did not create is never adopted, whatever its
+//!   name or contents. A copy that cannot be deleted yet (the game holds it) stays owned, or is
+//!   renamed `.revoked` and owned under that name, but is no longer allowed to run.
+//!
+//! Installed names are compared by `mint_lib::native_manifest::name_key` everywhere: the folder
+//! is Windows', so two spellings that differ only in case are one file.
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
@@ -19,7 +24,9 @@ use std::sync::Mutex;
 use fs_err as fs;
 use mint_lib::DRGInstallation;
 pub use mint_lib::native_manifest::DIR;
-use mint_lib::native_manifest::{self as manifest, Entry, MANIFEST, PREFIX, STATUS, is_safe_name};
+use mint_lib::native_manifest::{
+    self as manifest, Entry, MANIFEST, PREFIX, STATUS, is_safe_name, name_key,
+};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
@@ -160,63 +167,96 @@ fn read_allowlist(dir: &Path) -> Result<Vec<Entry>, String> {
     }
 }
 
-/// Every copy MINT placed and has not removed yet: the ownership list plus any safe name an
-/// allowlist line mentions, even in an allowlist that does not parse (only cleanup reads this).
-fn read_owned(dir: &Path) -> BTreeSet<String> {
-    let text = |name| std::fs::read_to_string(dir.join(name)).unwrap_or_default();
-    let mut owned: BTreeSet<String> = text(OWNED)
-        .lines()
-        .filter(|l| is_safe_name(l))
-        .map(str::to_owned)
-        .collect();
-    owned.extend(
-        text(MANIFEST)
-            .lines()
-            .filter_map(|l| l.split('\t').nth(1))
-            .filter(|n| is_safe_name(n))
-            .map(str::to_owned),
-    );
-    owned
+/// Mintfixed's cleanup authority: every file it created in `mint_native/` and has not removed yet,
+/// keyed by `name_key` (one key, one physical file). A `.revoked` name is a copy renamed aside and
+/// stays here until it is really gone. Nothing else in the folder is ever deleted.
+type Owned = BTreeMap<String, String>;
+
+fn is_owned_name(name: &str) -> bool {
+    is_safe_name(name.strip_suffix(REVOKED).unwrap_or(name))
 }
 
-fn write_owned(dir: &Path, owned: &BTreeSet<String>) -> std::io::Result<()> {
+/// The ownership list, or an error when it exists but cannot be read: an unreadable list must not
+/// be replaced by an empty one (that would drop records) nor be guessed from file names.
+fn read_owned(dir: &Path) -> std::io::Result<Owned> {
+    let text = match std::fs::read_to_string(dir.join(OWNED)) {
+        Ok(text) => text,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Owned::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
+        .filter(|l| is_owned_name(l))
+        .map(|n| (name_key(n), n.to_owned()))
+        .collect())
+}
+
+fn write_owned(dir: &Path, owned: &Owned) -> std::io::Result<()> {
     if owned.is_empty() {
         return remove_if_present(&dir.join(OWNED));
     }
-    let text: String = owned.iter().map(|n| format!("{n}\n")).collect();
+    let text: String = owned.values().map(|n| format!("{n}\n")).collect();
     write_atomic(&dir.join(OWNED), &text)
 }
 
-/// Delete a copy MINT placed; if the running game holds it, rename it aside so the next install
-/// deletes it. Either way it no longer has its allowlisted name.
-fn remove_copy(path: &Path) -> std::io::Result<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
-        Err(_) => {
-            let mut aside = path.as_os_str().to_owned();
-            aside.push(REVOKED);
-            std::fs::rename(path, aside)
+/// Remove an owned file. A copy the running game holds is renamed aside instead, and the owned
+/// record follows it to the new name; a record is dropped only once its file is gone.
+fn remove_owned(dir: &Path, owned: &mut Owned, key: &str) {
+    let Some(name) = owned.get(key).cloned() else {
+        return;
+    };
+    let path = dir.join(&name);
+    match std::fs::remove_file(&path) {
+        Ok(()) => {
+            owned.remove(key);
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            owned.remove(key);
+        }
+        Err(e) if name.ends_with(REVOKED) => {
+            warn!("native mods: cannot remove {name} yet: {e}");
+        }
+        Err(e) => {
+            let aside = format!("{name}{REVOKED}");
+            match std::fs::rename(&path, dir.join(&aside)) {
+                Ok(()) => {
+                    owned.remove(key);
+                    owned.insert(name_key(&aside), aside);
+                }
+                Err(e2) => warn!("native mods: cannot remove or rename {name} yet: {e}; {e2}"),
+            }
         }
     }
 }
 
-/// First step of every install, before the pak or anything else changes: no native DLL may run
-/// until `publish` has checked the new set. Cleanup ownership is kept.
-pub fn disable(installation: &DRGInstallation) -> Result<(), IntegrationError> {
-    let dir = dir_of(installation);
-    if !dir.join(MANIFEST).exists() {
-        return Ok(());
+/// Copy `from` to the owned name `target`, streamed. `overwrite` only for a name Mintfixed
+/// already owned before this install; anything else is created new, so a file that appeared
+/// since the collision check is never written over or adopted.
+fn copy_to(from: &Path, target: &Path, overwrite: bool) -> std::io::Result<()> {
+    let mut src = std::fs::File::open(from)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true);
+    if overwrite {
+        options.create(true).truncate(true);
+    } else {
+        options.create_new(true);
     }
-    write_owned(&dir, &read_owned(&dir))?;
-    remove_if_present(&dir.join(MANIFEST))?;
+    let mut dst = options.open(target)?;
+    std::io::copy(&mut src, &mut dst)?;
+    dst.sync_all()
+}
+
+/// First step of every install and of uninstall, before anything else changes: no native DLL may
+/// run until `publish` has checked a new set. Ownership is not touched.
+pub fn disable(installation: &DRGInstallation) -> Result<(), IntegrationError> {
+    remove_if_present(&dir_of(installation).join(MANIFEST))?;
     Ok(())
 }
 
 /// Last step of an install, once mods_P.pak and its lobby meta (which list these DLLs) are in
 /// place: make `mint_native/` hold exactly `mods`, each copy verified against the hash the user
-/// trusted, then publish the allowlist. Only files MINT placed are removed; a foreign file of the
-/// same name is refused unless it is the same bytes. Each mod's data folder is kept.
+/// confirmed, then publish the allowlist. Only files Mintfixed created are removed; a file of the
+/// same name it did not create is refused, whatever its contents. Each mod's data folder is kept.
 pub fn publish(
     installation: &DRGInstallation,
     mods: &[NativeFile],
@@ -224,6 +264,9 @@ pub fn publish(
     publish_checked(installation, mods, &LIVE_TRUST)
 }
 
+/// Every fallible step (validation, ownership records, copies and their verification, cleanup
+/// bookkeeping) comes before the allowlist write, which is the one commit point: an error from
+/// here always leaves native loading off.
 fn publish_checked(
     installation: &DRGInstallation,
     mods: &[NativeFile],
@@ -233,7 +276,16 @@ fn publish_checked(
     // Normally gone already (`disable`); a caller that skipped it still never leaves the old
     // allowlist live while files change.
     disable(installation)?;
-    let mut owned = read_owned(&dir);
+    let mut owned = read_owned(&dir)?;
+    let owned_before = owned.clone();
+    // What is on disk, by identity: on a case-sensitive Linux disk two spellings can both exist.
+    let mut on_disk: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            on_disk.entry(name_key(&name)).or_default().push(name);
+        }
+    }
 
     let mut new: Vec<Entry> = Vec::new();
     for (source, path, sha) in mods {
@@ -245,14 +297,18 @@ fn publish_checked(
         if !is_safe_name(&name) {
             return Err(err(format!("bad native mod file name {stem}")));
         }
-        if new.iter().any(|n| n.name.eq_ignore_ascii_case(&name)) {
+        let key = name_key(&name);
+        if new.iter().any(|n| name_key(&n.name) == key) {
             return Err(err(format!("two native mods are both named {stem}")));
         }
-        let target = dir.join(&name);
-        if !owned.contains(&name) && target.exists() && sha256_file(&target)? != *sha {
+        if let Some(foreign) = on_disk
+            .get(&key)
+            .into_iter()
+            .flatten()
+            .find(|n| owned.get(&key) != Some(*n))
+        {
             return Err(err(format!(
-                "{} already exists and was not installed by MINT; remove or rename it",
-                target.display()
+                "{DIR}/{foreign} already exists and was not created by Mintfixed; remove or rename it"
             )));
         }
         new.push(Entry {
@@ -264,46 +320,62 @@ fn publish_checked(
 
     if !new.is_empty() {
         fs::create_dir_all(&dir)?;
-        // Owned before the first byte is copied, so an interrupted copy is still cleaned up.
-        owned.extend(new.iter().map(|e| e.name.clone()));
-        write_owned(&dir, &owned)?;
     }
     for ((source, path, _), entry) in mods.iter().zip(&new) {
+        let key = name_key(&entry.name);
+        // An owned copy under another spelling of this name is the same file on NTFS but two on
+        // a case-sensitive Linux disk: remove it so exactly one copy, spelled as listed, remains.
+        if owned.get(&key).is_some_and(|n| *n != entry.name) {
+            remove_owned(&dir, &mut owned, &key);
+            if owned.contains_key(&key) {
+                write_owned(&dir, &owned)?;
+                return Err(err(format!(
+                    "cannot replace the old copy of {}; close DRG and run Install again",
+                    entry.name
+                )));
+            }
+        }
         let target = dir.join(&entry.name);
-        if sha256_file(&target).ok().as_deref() != Some(entry.sha256.as_str()) {
-            fs::copy(path, &target)?;
+        let reuse = owned.contains_key(&key)
+            && sha256_file(&target).ok().as_deref() == Some(entry.sha256.as_str());
+        if !reuse {
+            // Recorded before the first byte is written, so an interrupted copy is cleaned up.
+            let overwrite = owned_before.contains_key(&key) && owned.contains_key(&key);
+            owned.insert(key.clone(), entry.name.clone());
+            write_owned(&dir, &owned)?;
+            if let Err(e) = copy_to(path, &target, overwrite) {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    // Not ours after all: it appeared after the check. Give up the record.
+                    owned.remove(&key);
+                    write_owned(&dir, &owned)?;
+                    return Err(err(format!(
+                        "{DIR}/{} appeared during installation and was not created by Mintfixed",
+                        entry.name
+                    )));
+                }
+                return Err(e.into());
+            }
         }
         if sha256_file(&target)? != entry.sha256 {
-            remove_copy(&target).ok();
+            remove_owned(&dir, &mut owned, &key);
+            write_owned(&dir, &owned)?;
             return Err(err(format!(
-                "the copy of {source} does not match the file you trusted (it changed since you reviewed it); review it again"
+                "the copy of {source} does not match the file you confirmed (it changed since); review it again"
             )));
         }
     }
 
-    for name in owned.clone() {
-        if new.iter().any(|n| n.name == name) {
-            continue;
-        }
-        match remove_copy(&dir.join(&name)) {
-            Ok(()) => {
-                owned.remove(&name);
-            }
-            Err(e) => warn!("native mods: cannot remove old {name} yet: {e}"),
+    let keep: BTreeSet<String> = new.iter().map(|e| name_key(&e.name)).collect();
+    for key in owned.keys().cloned().collect::<Vec<_>>() {
+        if !keep.contains(&key) {
+            remove_owned(&dir, &mut owned, &key);
         }
     }
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            // Only MINT's own renamed copies: `mintmod_<name>.dll.revoked`.
-            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if name.starts_with(PREFIX) && name.ends_with(&format!(".dll{REVOKED}")) {
-                std::fs::remove_file(entry.path()).ok();
-            }
-        }
-    }
+    write_owned(&dir, &owned)?;
 
-    // Trust may have been revoked while this install ran on its copy of the config.
-    {
+    // The commit point. Trust may have been revoked while this install ran on its copy of the
+    // config; the GUI holds this lock while it changes trust and prunes.
+    if !new.is_empty() {
         let live = live.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(live) = live.as_ref()
             && let Some(e) = new
@@ -315,20 +387,15 @@ fn publish_checked(
                 e.source
             )));
         }
-        if !new.is_empty() {
-            write_atomic(&dir.join(MANIFEST), &manifest::render(&new))?;
-        }
+        write_atomic(&dir.join(MANIFEST), &manifest::render(&new))?;
     }
-    write_owned(&dir, &owned)?;
+
+    // Nothing fallible after the commit.
     if owned.is_empty() {
         std::fs::remove_dir(&dir).ok(); // Only when empty: data folders stay.
     }
     if !new.is_empty() {
-        info!(
-            "native mods: {} DLL(s) installed into {}",
-            new.len(),
-            dir.display()
-        );
+        info!("native mods: {} DLL(s) installed into {DIR}", new.len());
     }
     Ok(())
 }
@@ -379,15 +446,16 @@ pub struct Pruned {
 }
 
 /// Right after trust is revoked: take every installed DLL that is no longer trusted off the
-/// allowlist at once, then delete its copy. An allowlist that cannot be read or validated is
-/// dropped whole. An error means the allowlist could not be rewritten: the revoke has NOT
-/// taken effect on disk.
+/// allowlist at once, then delete its copy if Mintfixed owns it. An allowlist that cannot be read
+/// or validated is dropped whole. An error means the allowlist could not be rewritten: the revoke
+/// has NOT taken effect on disk. Anything after that (a locked copy, an unreadable ownership
+/// list) only delays cleanup; it never keeps a DLL authorized.
 pub fn prune(
     installation: &DRGInstallation,
     trusted: &BTreeMap<String, String>,
 ) -> Result<Pruned, IntegrationError> {
     let dir = dir_of(installation);
-    let (keep, drop): (Vec<_>, Vec<String>) = match read_allowlist(&dir) {
+    let (keep, drop): (Vec<_>, Option<Vec<String>>) = match read_allowlist(&dir) {
         Ok(entries) => {
             let (keep, drop): (Vec<_>, Vec<_>) = entries
                 .into_iter()
@@ -395,42 +463,58 @@ pub fn prune(
             if drop.is_empty() {
                 return Ok(Pruned::default());
             }
-            (keep, drop.into_iter().map(|e| e.name).collect())
+            (
+                keep,
+                Some(drop.into_iter().map(|e| name_key(&e.name)).collect()),
+            )
         }
         Err(e) => {
             warn!("native mods: dropping an allowlist that does not validate: {e}");
-            (Vec::new(), read_owned(&dir).into_iter().collect())
+            (Vec::new(), None)
         }
     };
     // Authorization first: once this lands, nothing dropped can run, whatever happens next.
-    let mut owned = read_owned(&dir);
     if keep.is_empty() {
         remove_if_present(&dir.join(MANIFEST))?;
     } else {
         write_atomic(&dir.join(MANIFEST), &manifest::render(&keep))?;
     }
+    let mut owned = match read_owned(&dir) {
+        Ok(owned) => owned,
+        Err(e) => {
+            warn!("native mods: cannot read {OWNED}, copies stay until the next install: {e}");
+            let dropped = drop.map_or(0, |d| d.len());
+            return Ok(Pruned {
+                dropped,
+                locked: dropped,
+            });
+        }
+    };
+    let keep: BTreeSet<String> = keep.iter().map(|e| name_key(&e.name)).collect();
+    // An allowlist that did not validate names nothing reliably: every owned copy not kept goes.
+    let drop = drop.unwrap_or_else(|| {
+        owned
+            .iter()
+            .filter(|(k, n)| !keep.contains(*k) && !n.ends_with(REVOKED))
+            .map(|(k, _)| k.clone())
+            .collect()
+    });
     let mut pruned = Pruned::default();
-    for name in drop {
+    for key in drop {
         pruned.dropped += 1;
-        match remove_copy(&dir.join(&name)) {
-            Ok(()) => {
-                owned.remove(&name);
-            }
-            Err(e) => {
-                warn!(
-                    "native mods: {name} is no longer allowed to load, but cannot be removed yet: {e}"
-                );
-                pruned.locked += 1;
-            }
+        let aside = name_key(&format!("{key}{REVOKED}"));
+        let had_aside = owned.contains_key(&aside);
+        remove_owned(&dir, &mut owned, &key);
+        if owned.contains_key(&key) || (!had_aside && owned.contains_key(&aside)) {
+            pruned.locked += 1;
         }
     }
     if let Err(e) = write_owned(&dir, &owned) {
         warn!("native mods: cannot update {OWNED}: {e}");
     }
     info!(
-        "native mods: {} untrusted DLL(s) taken off the allowlist in {}",
-        pruned.dropped,
-        dir.display()
+        "native mods: {} untrusted DLL(s) taken off the allowlist",
+        pruned.dropped
     );
     Ok(pruned)
 }
@@ -463,6 +547,7 @@ mod tests {
     impl Game {
         fn file(&self, name: &str, bytes: &[u8]) -> NativeFile {
             let path = self.tmp.path().join(name);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, bytes).unwrap();
             let sha = sha256_file(&path).unwrap();
             (path.display().to_string(), path, sha)
@@ -514,14 +599,21 @@ mod tests {
             }]
         );
 
-        // A foreign file of another mod's installed name is refused, and kept.
+        // A foreign file of another mod's installed name is refused, and kept: even with the
+        // very same bytes (contents never make a file Mintfixed's), and in any letter case.
         let b = g.file("b.dll", b"MZ b");
+        for (name, bytes) in [
+            ("mintmod_b.dll", &b"hand placed"[..]),
+            ("MINTMOD_B.DLL", b"MZ b"),
+        ] {
+            fs::write(g.dir.join(name), bytes).unwrap();
+            assert!(g.publish(std::slice::from_ref(&b)).is_err(), "{name}");
+            assert_eq!(fs::read(g.dir.join(name)).unwrap(), bytes);
+            assert!(!g.dir.join(MANIFEST).exists());
+            assert!(!read_owned(&g.dir).unwrap().contains_key(&name_key(name)));
+            fs::remove_file(g.dir.join(name)).unwrap();
+        }
         fs::write(g.dir.join("mintmod_b.dll"), b"hand placed").unwrap();
-        assert!(g.publish(&[b]).is_err());
-        assert_eq!(
-            fs::read(g.dir.join("mintmod_b.dll")).unwrap(),
-            b"hand placed"
-        );
 
         // Removing every mod deletes MINT's copies and lists, keeps the foreign file and data.
         fs::create_dir_all(g.dir.join("a")).unwrap();
@@ -603,13 +695,11 @@ mod tests {
         assert_eq!(prune(&g.installation, &trusted).unwrap(), one);
         assert!(!g.dir.join(MANIFEST).exists());
 
-        // Only MINT's own renamed copies are swept.
+        // A `.revoked` file is deleted only when an ownership record says Mintfixed made it.
         fs::create_dir_all(&g.dir).unwrap();
         fs::write(g.dir.join("mintmod_x.dll.revoked"), "x").unwrap();
-        fs::write(g.dir.join("theirs.revoked"), "y").unwrap();
         g.publish(&[]).unwrap();
-        assert!(!g.dir.join("mintmod_x.dll.revoked").exists());
-        assert!(g.dir.join("theirs.revoked").exists());
+        assert!(g.dir.join("mintmod_x.dll.revoked").exists());
     }
 
     #[test]
@@ -634,9 +724,62 @@ mod tests {
         );
         assert!(!g.dir.join(MANIFEST).exists(), "off the allowlist anyway");
         assert!(
-            read_owned(&g.dir).contains("mintmod_a.dll"),
-            "still MINT's to clean up"
+            read_owned(&g.dir)
+                .unwrap()
+                .contains_key(&name_key("mintmod_a.dll")),
+            "still Mintfixed's to clean up"
         );
+    }
+
+    #[test]
+    fn a_copy_renamed_aside_stays_owned_until_it_is_gone() {
+        let g = game();
+        let a = g.file("a.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&a)).unwrap();
+        // Deleting fails but renaming works, as for a DLL the running game has mapped: an empty
+        // directory in the copy's place behaves so on every OS.
+        let copy = g.dir.join("mintmod_a.dll");
+        fs::remove_file(&copy).unwrap();
+        fs::create_dir(&copy).unwrap();
+        let pruned = prune(&g.installation, &BTreeMap::new()).unwrap();
+        assert_eq!(pruned.locked, 1);
+        let aside = g.dir.join("mintmod_a.dll.revoked");
+        assert!(aside.is_dir() && !copy.exists());
+        let owned = read_owned(&g.dir).unwrap();
+        assert_eq!(
+            owned.values().collect::<Vec<_>>(),
+            ["mintmod_a.dll.revoked"]
+        );
+        // Still held: kept, still owned. Released: removed, record dropped.
+        g.publish(&[]).unwrap();
+        assert!(aside.exists());
+        fs::remove_dir(&aside).unwrap();
+        fs::write(&aside, b"MZ a").unwrap();
+        g.publish(&[]).unwrap();
+        assert!(!aside.exists());
+        assert!(!g.dir.join(OWNED).exists());
+    }
+
+    #[test]
+    fn a_case_only_rename_leaves_one_copy() {
+        let g = game();
+        let upper = g.file("A.dll", b"MZ a");
+        g.publish(std::slice::from_ref(&upper)).unwrap();
+        fs::remove_file(&upper.1).unwrap();
+        let lower = g.file("a.dll", b"MZ a2");
+        g.publish(std::slice::from_ref(&lower)).unwrap();
+        let names: Vec<String> = fs::read_dir(&g.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".dll"))
+            .collect();
+        assert_eq!(names, ["mintmod_a.dll"]);
+        assert_eq!(fs::read(g.dir.join("mintmod_a.dll")).unwrap(), b"MZ a2");
+        assert_eq!(g.allowed(), ["mintmod_a.dll"]);
+        assert_eq!(read_owned(&g.dir).unwrap().len(), 1);
+        // Two mods whose names differ only in case are one file: refused.
+        let other = g.file("sub/A.dll", b"MZ other");
+        assert!(g.publish(&[lower, other]).is_err());
     }
 
     #[test]
@@ -657,12 +800,11 @@ mod tests {
             ),
         )
         .unwrap();
-        fs::remove_file(g.dir.join(OWNED)).unwrap();
         assert!(installed(&g.installation).is_empty());
         let pruned = prune(&g.installation, &trust(&[&a])).unwrap();
         assert_eq!(pruned.dropped, 1);
         assert!(!g.dir.join(MANIFEST).exists());
-        assert!(!g.dir.join("mintmod_a.dll").exists());
+        assert!(!g.dir.join("mintmod_a.dll").exists(), "owned, so removed");
         assert!(outside.exists());
     }
 }

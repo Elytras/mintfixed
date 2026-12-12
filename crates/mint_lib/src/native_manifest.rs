@@ -59,6 +59,23 @@ fn is_reserved_device(name: &str) -> bool {
         })
 }
 
+/// The identity of an installed name: two names with the same key are one file in `mint_native/`.
+/// The game folder is Windows' (NTFS, or Wine's case-insensitive lookup under Proton), so names
+/// compare case-insensitively on every OS, the way NTFS does: each character's simple uppercase,
+/// not full case folding (so `ß` stays `ß`, as NTFS keeps it). Every place that compares installed
+/// names goes through this.
+pub fn name_key(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(u), None) => u,
+                _ => c,
+            }
+        })
+        .collect()
+}
+
 fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -85,7 +102,7 @@ pub fn parse(text: &str) -> Result<Vec<Entry>, String> {
         if source.is_empty() {
             return Err(format!("line {n}: no trust source"));
         }
-        if out.iter().any(|e| e.name.eq_ignore_ascii_case(name)) {
+        if out.iter().any(|e| name_key(&e.name) == name_key(name)) {
             return Err(format!("line {n}: {name} listed twice"));
         }
         out.push(Entry {
@@ -153,6 +170,22 @@ mod tests {
     }
 
     #[test]
+    fn name_identity_is_ntfs_case_insensitive() {
+        assert_eq!(name_key("mintmod_a.dll"), name_key("MINTMOD_A.DLL"));
+        assert_eq!(
+            name_key("mintmod_\u{e9}.dll"),
+            name_key("mintmod_\u{c9}.dll")
+        );
+        assert_eq!(
+            name_key("mintmod_\u{3c3}.dll"),
+            name_key("mintmod_\u{3a3}.dll")
+        );
+        // Simple case mapping only, as NTFS: no ß -> SS.
+        assert_ne!(name_key("mintmod_\u{df}.dll"), name_key("mintmod_ss.dll"));
+        assert_ne!(name_key("mintmod_a.dll"), name_key("mintmod_b.dll"));
+    }
+
+    #[test]
     fn manifest_parses_whole_or_not_at_all() {
         let e = Entry {
             sha256: "a".repeat(64),
@@ -172,6 +205,11 @@ mod tests {
             line(&e.sha256, "mintmod_a.dll", ""),
             format!("{HEADER}\n{}\tmintmod_a.dll\n", e.sha256),
             format!("{text}{}\tMINTMOD_A.dll\tx\n", e.sha256),
+            // Unicode case: one file on NTFS, so one name.
+            format!(
+                "{HEADER}\n{0}\tmintmod_\u{e9}.dll\tx\n{0}\tmintmod_\u{c9}.dll\ty\n",
+                e.sha256
+            ),
             format!("{text}\n"),
         ] {
             assert!(parse(&bad).is_err(), "{bad:?}");

@@ -60,16 +60,30 @@ install again.
      against what the app holds now (a revoke during the install fails it), and only then writes
      the allowlist, atomically (temporary file, then rename).
 
-   A failed, cancelled or interrupted install therefore leaves native loading off rather than an
-   old DLL set beside new metadata. The copies MINT placed are tracked in a separate list,
-   `mint_owned.txt`, written before the first copy, so the next install removes stale ones even
-   after an interruption; files MINT did not place are never touched. Uninstall removes MINT's
-   copies and both lists. The trust records and the installed DLL set are part of the install
+   Every fallible step of that last phase (ownership records, copies, their verification, removal
+   of stale copies and its bookkeeping) runs before the allowlist write, which is the one commit
+   point: an install that reports an error never leaves native loading on, and nothing after the
+   commit can fail. A failed, cancelled or interrupted install therefore leaves native loading off
+   rather than an old DLL set beside new metadata.
+
+   **Ownership.** The files MINT created are tracked in a separate list, `mint_owned.txt`. A name
+   is recorded before its file is created (with create-new, never over an existing file), so the
+   next install removes stale copies even after an interruption. A file MINT did not create is
+   never adopted: if one already holds an installed name, in any letter case, the install stops
+   and asks the user to remove or rename it, even when its bytes are identical. Names are compared
+   case-insensitively the way NTFS does (simple Unicode uppercase), on Windows and Linux alike,
+   for duplicates, ownership, collisions, revocation, cleanup and loader status.
+
+   **Uninstall** first removes the allowlist, before the pak, hook, Bitfix or anything else
+   changes; if that fails, nothing is touched. Only then does it remove the rest and, last, MINT's
+   own copies. A copy the running game holds stays recorded for later cleanup but can no longer
+   load. The trust records and the installed DLL set are part of the install
    fingerprint, so a change to either marks the install out of date.
 5. **Revoking.** *Don't trust it* and *Revoke all trust* rewrite the allowlist first, so the DLL
    cannot load at the next game start even if its file cannot be deleted (a running game holds
-   it). Then the copy is deleted, or renamed `.revoked` and deleted at the next install; it stays
-   in the ownership list until it is gone. If the allowlist cannot be rewritten, or the trust
+   it). Then the copy is deleted, or renamed `.revoked`; the ownership record follows it to that
+   name and is dropped only once the file is really gone. Only `.revoked` files with a record are
+   ever deleted. If the allowlist cannot be rewritten, or the trust
    cannot be saved, MINT says so instead of reporting a successful revoke. A running game keeps
    running a DLL it has already loaded until DRG exits. Trust cannot change while an install or
    cache update runs.
