@@ -53,8 +53,11 @@ pub fn is_native_spec(spec: &ModSpecification) -> bool {
     url.to_ascii_lowercase().ends_with(".dll")
 }
 
+/// Streamed: a DLL is never held in memory whole just to be hashed.
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
-    Ok(hex::encode(Sha256::digest(fs::read(path)?)))
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut fs::File::open(path)?, &mut hasher)?;
+    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Is the DLL at `path`, whose contents hash to `sha`, trusted? Only that exact file is.
@@ -84,12 +87,16 @@ pub struct Trusted {
 /// What `publish` installs: the profile's path (the trust key), the file to copy, its hash.
 pub type NativeFile = (String, PathBuf, String);
 
-/// Keep the native mods the user trusted; every other one goes into `skipped`, loudly.
+/// Keep the native mods the user trusted, each hashed afresh here (never a cached hash); every
+/// other one goes into `skipped`, loudly. With `approved` (the set the user confirmed in the GUI),
+/// the kept set must be exactly that set, path and hash, or the install stops before it changes
+/// anything: a DLL that changed, appeared or became trusted since needs a new confirmation.
 pub fn filter_trusted(
     trusted: &BTreeMap<String, String>,
+    approved: Option<&BTreeMap<String, String>>,
     native: Vec<(ModInfo, PathBuf)>,
     skipped: &mut Vec<SkippedMod>,
-) -> Vec<Trusted> {
+) -> Result<Vec<Trusted>, IntegrationError> {
     let mut out = Vec::new();
     for (info, path) in native {
         let mut skip = |reason| {
@@ -112,17 +119,37 @@ pub fn filter_trusted(
             skip("native DLL not trusted (never reviewed, or the file changed since)");
             continue;
         }
-        warn!(
-            "native mod {} (sha256 {sha}) will be installed: it runs as native code with your full rights, at your own risk",
-            path.display()
-        );
         out.push(Trusted {
             info,
             path,
             sha256: sha,
         });
     }
-    out
+    if let Some(approved) = approved {
+        let got: BTreeMap<&str, &str> = out
+            .iter()
+            .map(|t| (t.info.spec.url.as_str(), t.sha256.as_str()))
+            .collect();
+        let want: BTreeMap<&str, &str> = approved
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if got != want {
+            return Err(err(
+                "the native DLLs to install are not the ones you confirmed (one changed, appeared or \
+                 lost its trust since); nothing was changed. Run Install again to confirm the current set"
+                    .into(),
+            ));
+        }
+    }
+    for t in &out {
+        warn!(
+            "native mod {} (sha256 {}) will be installed: it runs as native code with your full rights, at your own risk",
+            t.path.display(),
+            t.sha256
+        );
+    }
+    Ok(out)
 }
 
 fn err(msg: String) -> IntegrationError {
@@ -582,6 +609,44 @@ mod tests {
         assert!(native(r"D:\dev\C#\mod\x64\Release\mod.dll"));
         assert!(native("https://example.com/mod.dll?x=1#y"));
         assert!(!native("C:/m/a.dll.zip"));
+    }
+
+    #[test]
+    fn only_the_confirmed_set_is_installed() {
+        let g = game();
+        let info = |(source, path, _): &NativeFile| {
+            let spec = ModSpecification::new(source.clone());
+            let info = ModInfo {
+                provider: "file",
+                name: source.clone(),
+                spec: spec.clone(),
+                versions: vec![],
+                resolution: crate::providers::ModResolution::resolvable(source.clone().into()),
+                suggested_require: false,
+                suggested_dependencies: vec![],
+                modio_id: None,
+                modio_tags: None,
+            };
+            (info, path.clone())
+        };
+        let (a, b) = (g.file("a.dll", b"MZ a"), g.file("b.dll", b"MZ b"));
+        let trusted = trust(&[&a, &b]);
+        let run = |approved: Option<&BTreeMap<String, String>>| {
+            filter_trusted(
+                &trusted,
+                approved,
+                vec![info(&a), info(&b)],
+                &mut Vec::new(),
+            )
+            .map(|v| v.len())
+        };
+        assert_eq!(run(None).unwrap(), 2, "the CLI: trust alone");
+        assert_eq!(run(Some(&trusted)).unwrap(), 2);
+        // A trusted DLL the user did not confirm, or a confirmed one that changed since: refused.
+        assert!(run(Some(&trust(&[&a]))).is_err());
+        assert!(run(Some(&BTreeMap::new())).is_err());
+        fs::write(&b.1, b"MZ b, changed after the confirmation").unwrap();
+        assert!(run(Some(&trusted)).is_err());
     }
 
     #[test]

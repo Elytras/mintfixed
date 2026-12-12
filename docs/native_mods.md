@@ -45,8 +45,14 @@ install again.
    acknowledgement and clicks *Trust this DLL*. MINT records the file's path **and SHA-256**. If
    the file changes, its hash no longer matches and the DLL is untrusted until reviewed again.
    There is no switch that trusts by path alone or skips any warning.
-3. **Before every install** that would run a trusted DLL, MINT lists each DLL with its hash and
-   asks to continue.
+3. **Before every install** that would run a trusted DLL, MINT hashes each DLL afresh, lists it
+   with that hash and asks to continue. The confirmation approves exactly that set of paths and
+   hashes, and the install carries it to the worker. The worker hashes each DLL again (never from
+   a cache) and, unless the trusted set it finds is exactly the approved one, stops before it
+   changes anything and asks for a new confirmation. Each copy is then hashed against the approved
+   hash, and the trust is checked again just before the allowlist is written. A size/mtime hash
+   cache only feeds the Native Mods tab's display; it never authorizes anything. (The CLI has no
+   confirmation step: there the trust given in the app alone decides.)
 4. **Integration** is ordered so that no DLL can run with a pak or lobby meta that does not list
    it:
    - First, before the pak or anything else changes, it removes `mint_native/mint_installed.txt`,

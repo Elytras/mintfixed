@@ -262,6 +262,7 @@ impl From<&VersionAnnotatedConfig> for MetaConfig {
             bundled_crash_reporter: value.bundled_crash_reporter,
             bitfix_enabled: value.bitfix_enabled,
             native_mods_trusted: value.native_mods_trusted.clone(),
+            native_mods_approved: None,
         }
     }
 }

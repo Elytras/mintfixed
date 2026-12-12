@@ -32,11 +32,22 @@ pub(in crate::gui) struct NativeModsUi {
     review: Option<Review>,
     /// Newly added untrusted DLLs whose review opens next, one after another.
     queue: VecDeque<String>,
-    pending_install: Option<(Vec<crate::state::InstallEntry>, PathBuf)>,
+    pending_install: Option<PendingInstall>,
     /// DLLs whose review already opened on its own this session.
     prompted: HashSet<String>,
     seen_revision: Option<u64>,
 }
+
+/// An install held for the confirmation, with what the dialog shows: every native DLL as hashed
+/// once when Install was clicked, never re-read while it is open.
+struct PendingInstall {
+    mods: Vec<crate::state::InstallEntry>,
+    pak: PathBuf,
+    natives: Vec<(String, Trust, Option<String>)>,
+}
+
+/// The exact `path -> SHA-256` set a confirmation approves: what the worker must find.
+type Approved = BTreeMap<String, String>;
 
 struct Review {
     path: String,
@@ -79,15 +90,19 @@ enum Trust {
     Unreadable,
 }
 
-fn trust_of(trusted: &BTreeMap<String, String>, path: &str) -> (Trust, Option<String>) {
-    let sha = cached_sha(path);
-    let state = match &sha {
+fn trust_with(trusted: &BTreeMap<String, String>, path: &str, sha: Option<&str>) -> Trust {
+    match sha {
         None => Trust::Unreadable,
-        Some(_) if is_trusted(trusted, path, sha.as_deref()) => Trust::Trusted,
+        Some(_) if is_trusted(trusted, path, sha) => Trust::Trusted,
         Some(_) if trusted.contains_key(path) => Trust::Changed,
         Some(_) => Trust::Untrusted,
-    };
-    (state, sha)
+    }
+}
+
+/// For display only: the hash may come from the size/mtime cache.
+fn trust_of(trusted: &BTreeMap<String, String>, path: &str) -> (Trust, Option<String>) {
+    let sha = cached_sha(path);
+    (trust_with(trusted, path, sha.as_deref()), sha)
 }
 
 /// The warning on the page and in both dialogs, in the app's own icon and colours.
@@ -114,24 +129,37 @@ struct Row {
 }
 
 impl App {
-    /// Called by `start_integrate_job`: hold the install for the confirmation when it would run
-    /// any trusted DLL. Returns true when the install may start now.
+    /// Called by `start_integrate_job`. Hashes every native DLL of the install afresh (the
+    /// display cache never decides authorization). With no trusted DLL among them the install
+    /// may start now, approving the empty set: `Some`. Otherwise it is held for the confirmation,
+    /// which approves exactly the trusted DLLs it shows: `None`.
     pub(in crate::gui) fn native_mods_allow_install(
         &mut self,
         mods: &[crate::state::InstallEntry],
         fsd_pak: &Path,
-        confirmed: bool,
-    ) -> bool {
+    ) -> Option<BTreeMap<String, String>> {
         let trusted = &self.state.config.native_mods_trusted;
-        if confirmed
-            || !mods.iter().any(|m| {
-                is_native_spec(&m.spec) && trust_of(trusted, &m.spec.url).0 == Trust::Trusted
+        let natives: Vec<(String, Trust, Option<String>)> = mods
+            .iter()
+            .filter(|m| is_native_spec(&m.spec))
+            .map(|m| {
+                let sha = crate::native_mods::sha256_file(Path::new(&m.spec.url)).ok();
+                (
+                    m.spec.url.clone(),
+                    trust_with(trusted, &m.spec.url, sha.as_deref()),
+                    sha,
+                )
             })
-        {
-            return true;
+            .collect();
+        if !natives.iter().any(|(_, t, _)| *t == Trust::Trusted) {
+            return Some(Approved::new());
         }
-        self.native_mods.pending_install = Some((mods.to_vec(), fsd_pak.to_path_buf()));
-        false
+        self.native_mods.pending_install = Some(PendingInstall {
+            mods: mods.to_vec(),
+            pak: fsd_pak.to_path_buf(),
+            natives,
+        });
+        None
     }
 
     /// The dialogs, drawn over every tab.
@@ -271,25 +299,17 @@ impl App {
     }
 
     fn show_native_install_confirmation(&mut self, ctx: &egui::Context) {
-        let Some((mods, _)) = self.native_mods.pending_install.as_ref() else {
+        let Some(pending) = self.native_mods.pending_install.as_ref() else {
             return;
         };
-        let trusted = &self.state.config.native_mods_trusted;
-        let natives: Vec<(String, Trust, Option<String>)> = mods
-            .iter()
-            .filter(|m| is_native_spec(&m.spec))
-            .map(|m| {
-                let (trust, sha) = trust_of(trusted, &m.spec.url);
-                (m.spec.url.clone(), trust, sha)
-            })
-            .collect();
+        let natives = &pending.natives;
         let (mut go, mut cancel) = (false, false);
         egui::Modal::new(egui::Id::new("mint-native-install-confirmation")).show(ctx, |ui| {
             ui.set_max_width(560.0);
             ui.heading("This install runs native code");
             warning(ui, "These DLLs will run with your full rights");
             ui.add_space(6.0);
-            for (path, trust, sha) in &natives {
+            for (path, trust, sha) in natives {
                 if *trust == Trust::Trusted {
                     ui.label(RichText::new(format!("Will run: {}", file_name(path))).strong())
                         .on_hover_text(path);
@@ -300,6 +320,7 @@ impl App {
                 }
             }
             ui.add_space(6.0);
+            ui.weak("Only these exact files are approved. If any of them changes, or another DLL becomes trusted, before the install copies them, it stops and asks again.");
             ui.horizontal(|ui| {
                 go = ui
                     .add(mint_text_button(
@@ -310,8 +331,14 @@ impl App {
             });
         });
         if go {
-            let (mods, pak) = self.native_mods.pending_install.take().unwrap();
-            self.start_integrate_job_confirmed(ctx, mods, pak);
+            let pending = self.native_mods.pending_install.take().unwrap();
+            let approved: Approved = pending
+                .natives
+                .into_iter()
+                .filter(|(_, t, _)| *t == Trust::Trusted)
+                .filter_map(|(path, _, sha)| Some((path, sha?)))
+                .collect();
+            self.start_integrate_job_confirmed(ctx, pending.mods, pending.pak, approved);
         } else if cancel {
             self.native_mods.pending_install = None;
             self.status_state.last_action = Some(LastAction::info("Install cancelled".into()));

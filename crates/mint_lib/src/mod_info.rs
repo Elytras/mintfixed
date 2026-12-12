@@ -214,6 +214,11 @@ pub struct MetaConfig {
     /// `mint_native/mint_installed.txt` instead.
     #[serde(skip)]
     pub native_mods_trusted: std::collections::BTreeMap<String, String>,
+    /// Integration-only: the exact native DLL set (path -> SHA-256) the user confirmed for this
+    /// install. The install refuses to run unless the DLLs it would install are exactly these.
+    /// `None` only where no confirmation step exists (the CLI): trust alone decides there.
+    #[serde(skip)]
+    pub native_mods_approved: Option<std::collections::BTreeMap<String, String>>,
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MetaMod {

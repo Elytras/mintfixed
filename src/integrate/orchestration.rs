@@ -71,9 +71,10 @@ pub(crate) fn integrate_with_report<P: AsRef<Path>>(
     let native_count = native.len();
     let native = crate::native_mods::filter_trusted(
         &config.native_mods_trusted,
+        config.native_mods_approved.as_ref(),
         native,
         &mut report.skipped,
-    );
+    )?;
     report.installed -= native_count - native.len();
     let Ok(installation) = DRGInstallation::from_pak_path(&path_pak) else {
         return Err(IntegrationError::DrgInstallationNotFound {
