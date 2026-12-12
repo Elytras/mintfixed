@@ -153,9 +153,17 @@ storage<TAB><absolute path of the storage folder>
 ```
 
 It is the commit point of an install and the only way the hook finds anything. The hook loads
-nothing unless the pointer parses whole, the folder it names exists and that folder's
-`install.txt` holds the same id. There is no fallback location. Under Proton/Wine a Linux path is
-converted to its Windows form with `wine_get_dos_file_name`.
+nothing unless all of these hold:
+
+- the pointer parses whole, and its storage path is absolute (a Unix, drive or UNC path, with no
+  `.` or `..` component);
+- the folder it names exists and its `install.txt` holds the same id;
+- that folder's `game.txt` names the very folder the game runs from, compared by volume and file
+  id rather than by spelling. Matching ids alone are not enough: a pointer copied into another
+  installation, or a storage folder copied from one, loads nothing.
+
+There is no fallback location. Under Proton/Wine a Linux path is converted to its Windows form
+with `wine_get_dos_file_name`.
 
 - **Launching from Steam** works the same as from MINT: the hook reads the pointer, wherever the
   game is started from.

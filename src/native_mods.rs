@@ -31,8 +31,8 @@ use std::sync::Mutex;
 use fs_err as fs;
 use mint_lib::DRGInstallation;
 use mint_lib::native_manifest::{
-    self as manifest, BOOTSTRAP, Bootstrap, DIR, Entry, INSTALL_ID, LEGACY_DIR, MANIFEST, PREFIX,
-    STATUS, is_safe_name, name_key,
+    self as manifest, BOOTSTRAP, Bootstrap, DIR, Entry, GAME, INSTALL_ID, LEGACY_DIR, MANIFEST,
+    PREFIX, STATUS, is_safe_name, name_key,
 };
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
@@ -42,8 +42,6 @@ use crate::integrate::IntegrationError;
 use crate::providers::{ModInfo, ModSpecification};
 
 const OWNED: &str = "mint_owned.txt";
-/// In a storage folder: the game's `Binaries/Win64` it serves, so `withdraw_all` finds the pointer.
-const GAME: &str = "game.txt";
 /// A copy that could not be deleted (the game had it loaded) is renamed to this, plus a digit when
 /// that name is taken, and removed by the next install. The hook only loads allowlisted names,
 /// never these.
@@ -505,6 +503,13 @@ fn publish_checked(
         None if mods.is_empty() => return Ok(()),
         None => return Err(storage_or_err(None, installation).unwrap_err()),
     };
+    // The pointer must hold a plain absolute path, or the hook refuses it.
+    if !mods.is_empty() && !manifest::is_absolute_path(&dir.to_string_lossy()) {
+        return Err(err(format!(
+            "the native mod folder {} is not a plain absolute path",
+            dir.display()
+        )));
+    }
     remove_if_present(&dir.join(MANIFEST))?;
     let mut owned = read_owned(&dir)?;
     let owned_before = owned.clone();
@@ -943,7 +948,7 @@ mod tests {
         let stranger = installation_at(g.tmp.path().join("FSD3"));
         let pointer = Bootstrap {
             install_id: installation_id(&stranger),
-            storage: "elsewhere".into(),
+            storage: "/elsewhere".into(),
         };
         let stranger_pointer = stranger.binaries_directory().join(BOOTSTRAP);
         fs::write(&stranger_pointer, manifest::render_bootstrap(&pointer)).unwrap();

@@ -13,6 +13,9 @@ pub const DIR: &str = "native_mods";
 pub const DATA_DIR: &str = "data";
 /// In a storage folder: the installation id, so the hook can tell it is the right one.
 pub const INSTALL_ID: &str = "install.txt";
+/// In a storage folder: the game's `Binaries/Win64` it serves, as Mintfixed saw it. The hook loads
+/// only if that is the folder it runs from; `withdraw_all` uses it to find the pointer.
+pub const GAME: &str = "game.txt";
 /// The game folder's pointer to its storage, in `Binaries/Win64/`. It is what authorizes native
 /// loading at all: install and uninstall remove it first, install writes it last.
 pub const BOOTSTRAP: &str = "mint_native.txt";
@@ -322,6 +325,20 @@ pub fn render_bootstrap(b: &Bootstrap) -> String {
 }
 
 /// The whole pointer or an error: the hook loads nothing from a pointer it cannot read whole.
+/// An absolute path as Mintfixed writes one, judged the same on every OS: a Unix path (`/...`,
+/// Mintfixed on Linux), a drive path (`C:\...`) or a UNC path (`\\server\share\...`), with no
+/// `.` or `..` component. A relative or drive-relative path would depend on the current directory.
+pub fn is_absolute_path(path: &str) -> bool {
+    let b = path.as_bytes();
+    let rooted = path.starts_with('/')
+        || path.starts_with(r"\\")
+        || (b.len() >= 3
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'\\' | b'/'));
+    rooted && !path.split(['/', '\\']).any(|c| c == "." || c == "..")
+}
+
 pub fn parse_bootstrap(text: &str) -> Result<Bootstrap, String> {
     let mut lines = text.lines();
     if lines.next() != Some(BOOTSTRAP_HEADER) {
@@ -339,8 +356,8 @@ pub fn parse_bootstrap(text: &str) -> Result<Bootstrap, String> {
     if !is_install_id(&install_id) {
         return Err("bad installation id".into());
     }
-    if storage.is_empty() || storage.contains(['\0', '\t']) {
-        return Err("bad storage path".into());
+    if !is_absolute_path(&storage) || storage.contains(['\0', '\t']) {
+        return Err("the storage path is not an absolute path".into());
     }
     if lines.any(|l| !l.is_empty()) {
         return Err("unexpected trailing lines".into());
@@ -431,12 +448,21 @@ mod tests {
             ..b.clone()
         };
         assert_eq!(parse_bootstrap(&render_bootstrap(&unix)).unwrap(), unix);
+        for good in [r"\\server\share\mint", r"\\?\C:\mint", "D:/mint"] {
+            assert!(is_absolute_path(good), "{good}");
+        }
         for bad in [
             String::new(),
             "id\t0123456789abcdef\nstorage\tC:\\x\n".to_string(),
             format!("{BOOTSTRAP_HEADER}\nid\tXYZ\nstorage\tC:\\x\n"),
             format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\n"),
             format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\t\n"),
+            // The storage path must be absolute, with no `.` or `..`.
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\tnative_mods\\x\n"),
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\tC:native_mods\n"),
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\t\\native_mods\n"),
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\tC:\\a\\..\\b\n"),
+            format!("{BOOTSTRAP_HEADER}\nid\t0123456789abcdef\nstorage\t/a/./b\n"),
             format!("{}extra\n", render_bootstrap(&b)),
         ] {
             assert!(parse_bootstrap(&bad).is_err(), "{bad:?}");

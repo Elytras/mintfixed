@@ -21,7 +21,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use mint_lib::native_manifest::{
-    self as manifest, BOOTSTRAP, DATA_DIR, INSTALL_ID, LoadState, MANIFEST, STATUS, Session,
+    self as manifest, BOOTSTRAP, DATA_DIR, GAME, INSTALL_ID, LoadState, MANIFEST, STATUS, Session,
     StatusRow,
 };
 use sha2::{Digest, Sha256};
@@ -89,7 +89,52 @@ fn resolve_storage(bin: &Path) -> std::result::Result<Option<PathBuf>, String> {
                 .into(),
         );
     }
+    // The ids only say the pointer and the folder agree with each other. That the folder serves
+    // this very game is checked against the folder the game runs from: a pointer copied into
+    // another installation, or a storage folder copied from one, loads nothing.
+    let game = std::fs::read_to_string(storage.join(GAME)).map_err(|e| {
+        format!("the native mod folder names no game folder ({e}); run Install in Mintfixed")
+    })?;
+    if !same_dir(&game_path(game.trim_end())?, bin) {
+        return Err(
+            "the native mod folder was set up for another game folder; run Install in Mintfixed"
+                .into(),
+        );
+    }
     Ok(Some(storage))
+}
+
+/// Whether two paths are one directory, by volume serial number and file index, so letter case,
+/// a link or junction, `\\?\` or Wine's drive mapping cannot make one folder look like two, or
+/// two like one. Anything that cannot be opened is not the same.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (dir_id(a), dir_id(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn dir_id(path: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::{
+        Foundation::HANDLE,
+        Storage::FileSystem::{
+            BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, GetFileInformationByHandle,
+        },
+    };
+    // A directory opens only with backup semantics; no access right is needed for its identity.
+    let dir = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0)
+        .open(path)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info) }.ok()?;
+    Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
 
 /// The storage path as this process can open it. A Mintfixed on Linux writes the Unix path; under
@@ -499,6 +544,21 @@ mod tests {
             "another installation's storage"
         );
         std::fs::write(storage.join(INSTALL_ID), "0123456789abcdef\n").unwrap();
+        assert!(resolve_storage(&bin).is_err(), "no game folder recorded");
+        // Ids that agree are not enough: the storage must serve the folder the game runs from.
+        let other = tmp.path().join("OtherGame").join("Win64");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(storage.join(GAME), format!("{}\n", other.display())).unwrap();
+        assert!(resolve_storage(&bin).is_err(), "set up for another game");
+        std::fs::copy(bin.join(BOOTSTRAP), other.join(BOOTSTRAP)).unwrap();
+        std::fs::write(storage.join(GAME), format!("{}\n", bin.display())).unwrap();
+        assert!(
+            resolve_storage(&other).is_err(),
+            "a pointer copied into another game"
+        );
+        // Another spelling of the same folder is the same folder.
+        let upper = bin.display().to_string().to_uppercase();
+        std::fs::write(storage.join(GAME), format!("{upper}\n")).unwrap();
         assert_eq!(resolve_storage(&bin), Ok(Some(storage.clone())));
         pointer(&tmp.path().join("moved-away"));
         assert!(resolve_storage(&bin).is_err(), "never a fallback");
