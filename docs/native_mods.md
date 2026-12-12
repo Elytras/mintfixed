@@ -40,6 +40,11 @@ install again.
    local DLLs to the active profile. They are profile entries like any mod (a profile imported with
    DLLs in it shows them there too), but the Mods list does not show them and does not accept
    them, and PAK mods and Bitfix scripts never appear on this tab. A new DLL starts **untrusted**.
+   A DLL's switch on the tab works as on the Mods tab: for a member of a shared group it is this
+   profile's override, never the group itself. Removing a DLL removes it from this profile; for a
+   shared group's member the tab says so and asks first, as the Mods tab does, because every
+   profile using the group loses it. The tab hashes files on a worker thread (keyed by size and
+   mtime) and never in a frame.
 2. **Opt-in, per file.** The review dialog opens on its own for every newly added untrusted DLL,
    one after another, or from *Review…* on the tab. The user reads the warning, ticks the
    acknowledgement and clicks *Trust this DLL*. MINT records the file's path **and SHA-256**. If
@@ -85,7 +90,8 @@ install again.
    own copies. A copy the running game holds stays recorded for later cleanup but can no longer
    load. The trust records and the installed DLL set are part of the install
    fingerprint, so a change to either marks the install out of date.
-5. **Revoking.** *Don't trust it* and *Revoke all trust* rewrite the allowlist first, so the DLL
+5. **Revoking.** *Don't trust it* (in the review, which opens for a missing or unreadable file
+   too) and *Revoke all trust* rewrite the allowlist first, so the DLL
    cannot load at the next game start even if its file cannot be deleted (a running game holds
    it). Then the copy is deleted, or renamed `.revoked`; the ownership record follows it to that
    name and is dropped only once the file is really gone. Only `.revoked` files with a record are
@@ -114,21 +120,56 @@ install again.
    - calls `mint_mod_load(api, mod)`. A non-zero return is logged and the mod is not unloaded at
      exit; the DLL stays mapped.
 
-   Each outcome goes to `mint_hook.log` and to `mint_native/mint_load_status.txt`
-   (`name<TAB>sha256<TAB>outcome`), which the Native Mods tab and Diagnostics show.
+   Each step goes to `mint_hook.log` and to `mint_native/mint_load_status.txt`, **before** it is
+   taken, so a DLL that crashes or hangs the game leaves the step it stopped at (format below).
 7. **Exit.** When `WinMain` returns, the hook calls each loaded mod's optional `mint_mod_unload()`.
 
 ## Diagnostics
 
-- The Native Mods tab shows each DLL's trust state, hash, whether it is installed, and what the
-  loader did with it at the last game start.
-- Diagnostics → Files → *Game & integration* lists `mint_installed.txt` and
-  `mint_load_status.txt`.
+### Loader status
+
+`mint_native/mint_load_status.txt` belongs to one game session. The hook rewrites it whole
+(temporary file, then rename) at every step, so it always holds that session's latest state:
+
+```
+mint-native-status 1
+session<TAB><pid><TAB><start, unix ms>
+<installed name><TAB><sha256 expected><TAB><state><TAB><detail>
+```
+
+One line per allowlisted DLL, in load order; a refused allowlist gives one `*` line. All rows
+start `pending`. The states (`mint_lib::native_manifest::LoadState`):
+
+| state | meaning | its code ran? |
+|---|---|---|
+| `pending` | not reached yet; in a finished session, the game stopped before it | no |
+| `unreadable` | the file could not be opened or read | no |
+| `hash_mismatch` | the bytes are not the ones trusted | no |
+| `invalid_image` | not a valid x64 DLL, or lacks the required exports; never mapped | no |
+| `mapping` | `LoadLibraryExW` started (DllMain runs here); left so = crashed or hung there | yes |
+| `map_failed` | Windows refused to map it | may have |
+| `version_mismatch` | mapped, DllMain ran, other API version: `mint_mod_load` not called | yes |
+| `initializing` | `mint_mod_load` was called; left so = crashed or hung there | yes |
+| `init_failed` | `mint_mod_load` returned non-zero | yes |
+| `loaded` | `mint_mod_load` returned 0 | yes |
+| `refused` | the allowlist was refused; nothing loaded | no |
+
+A mapped DLL is not an initialized one: an API version mismatch or a failed `mint_mod_load` still
+means native code ran. Details carry file names and error texts, never paths.
+
+- The Native Mods tab keeps each kind of state apart per DLL: its switch and its group's switch
+  in this profile, trust, whether the allowlist authorizes it (and whether that is the current
+  file or an older copy), whether the copy is present, and the latest game start's outcome. The
+  outcome is matched by installed name (case-insensitively) **and** SHA-256, so a result for an
+  earlier build with the same name is never shown for the current one. A step left `pending`,
+  `mapping` or `initializing` is shown as interrupted.
+- Diagnostics → Files → *Game & integration* lists `mint_load_status.txt`. It does not list
+  `mint_installed.txt`, which holds the user's source paths.
 - `crash_context.json`, read by BP-Crash-Reporter, lists the installed DLLs by file name and
   SHA-256 (`native_mods`), never by the user's path. Package ownership cannot attribute a crash
-  in native code, so this list is how a report shows native mods were present. The loader's
-  outcomes are not in the crash context (they are only known once the game runs); they are in
-  `mint_hook.log` and `mint_load_status.txt`.
+  in native code. Because the status file is written before each step, a crash reporter that
+  reads it after a crash sees which DLL was being mapped or initialized, without relying on
+  post-initialization results.
 
 ## ABI
 

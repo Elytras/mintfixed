@@ -17,8 +17,10 @@ use std::{
     sync::{Mutex, OnceLock},
 };
 
-use anyhow::{Context, Result, bail};
-use mint_lib::native_manifest::{self as manifest, DIR, MANIFEST, PREFIX, STATUS};
+use anyhow::{Context, Result, anyhow};
+use mint_lib::native_manifest::{
+    self as manifest, DIR, LoadState, MANIFEST, PREFIX, STATUS, Session, StatusRow,
+};
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
 use windows::{
@@ -65,43 +67,99 @@ fn manifest_dir() -> Option<PathBuf> {
     Some(std::env::current_exe().ok()?.parent()?.join(DIR))
 }
 
-/// Load every DLL in the manifest and record each outcome in `mint_load_status.txt` for MINT's
-/// Native Mods page. Runs in the `WinMain` detour: on the main thread, outside the loader lock,
-/// before the engine starts. A DLL that fails a check is logged and skipped, but each DLL's own
-/// `DllMain` runs as soon as it is mapped, before its API version can be asked: a native mod can
-/// still crash or hang the game's start.
+/// Load every DLL in the manifest. Runs in the `WinMain` detour: on the main thread, outside the
+/// loader lock, before the engine starts. A DLL that fails a check is logged and skipped, but each
+/// DLL's own `DllMain` runs as soon as it is mapped, before its API version can be asked: a native
+/// mod can still crash or hang the game's start. That is why every step is recorded in
+/// `mint_load_status.txt` *before* it is taken (see `Status`).
 pub fn load_all() {
     let Some(dir) = manifest_dir() else { return };
-    let rows = load_dir(&dir);
-    if dir.is_dir() {
-        let text: String = rows
-            .iter()
-            .map(|(name, sha, outcome)| format!("{name}\t{sha}\t{outcome}\n"))
-            .collect();
-        if let Err(e) = std::fs::write(dir.join(STATUS), text) {
+    let started_unix_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    let mut status = Status {
+        path: dir.is_dir().then(|| dir.join(STATUS)),
+        session: Session {
+            pid: std::process::id(),
+            started_unix_ms,
+        },
+        rows: Vec::new(),
+    };
+    load_dir(&dir, &mut status);
+}
+
+/// This game session's loader status, rewritten whole (temporary file, then rename) at every step,
+/// so the file always holds this session's latest state. A DLL that crashes or hangs the game
+/// leaves its row at `mapping` or `initializing`, and the rows after it at `pending`: the Native
+/// Mods tab and BP-Crash-Reporter can tell where it stopped. Rows carry file names, never paths.
+struct Status {
+    path: Option<PathBuf>,
+    session: Session,
+    rows: Vec<StatusRow>,
+}
+
+impl Status {
+    fn set(&mut self, index: usize, state: LoadState, detail: String) {
+        let row = &mut self.rows[index];
+        row.state = state;
+        row.detail = detail;
+        crate::startup_checkpoint(&format!("Native mod {}: {}", row.name, state.token()));
+        self.flush();
+    }
+
+    fn flush(&self) {
+        let Some(path) = &self.path else { return };
+        let tmp = path.with_extension("txt.tmp");
+        let result = std::fs::write(&tmp, manifest::render_status(self.session, &self.rows))
+            .and_then(|()| std::fs::rename(&tmp, path));
+        if let Err(e) = result {
             warn!("native mods: cannot write {STATUS}: {e}");
         }
     }
 }
 
-/// `(installed name, sha256, outcome)` per DLL; one `*` row when the manifest itself is refused.
-fn load_dir(dir: &Path) -> Vec<(String, String, String)> {
-    let refuse = |why: String| {
+fn load_dir(dir: &Path, status: &mut Status) {
+    let refuse = |status: &mut Status, why: String| {
         error!("native mods: NONE loaded: {why}");
         crate::startup_checkpoint(&format!("Native mods: none loaded: {why}"));
-        vec![("*".to_string(), String::new(), format!("not loaded: {why}"))]
+        status.rows = vec![StatusRow {
+            name: "*".into(),
+            sha256: String::new(),
+            state: LoadState::Refused,
+            detail: why,
+        }];
+        status.flush();
     };
     let text = match std::fs::read_to_string(dir.join(MANIFEST)) {
         Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(e) => return refuse(format!("cannot read {MANIFEST}: {e}")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Replace the previous session's rows: nothing is authorized now.
+            return status.flush();
+        }
+        Err(e) => return refuse(status, format!("cannot read {MANIFEST}: {e}")),
     };
     let entries = match manifest::parse(&text) {
         Ok(entries) => entries,
-        Err(e) => return refuse(format!("{MANIFEST} is invalid ({e}); run Install in MINT")),
+        Err(e) => {
+            return refuse(
+                status,
+                format!("{MANIFEST} is invalid ({e}); run Install in Mintfixed"),
+            );
+        }
     };
+    status.rows = entries
+        .iter()
+        .map(|e| StatusRow {
+            name: e.name.clone(),
+            sha256: e.sha256.clone(),
+            state: LoadState::Pending,
+            detail: String::new(),
+        })
+        .collect();
+    status.flush();
     if entries.is_empty() {
-        return Vec::new();
+        return;
     }
     warn!("################################################################################");
     warn!(
@@ -113,28 +171,36 @@ fn load_dir(dir: &Path) -> Vec<(String, String, String)> {
     warn!("################################################################################");
     crate::startup_checkpoint(&format!("Native mods: loading {} DLL(s)", entries.len()));
 
-    entries
-        .into_iter()
-        .map(|e| {
-            let file = &e.name;
-            crate::startup_checkpoint(&format!(
-                "Native mod {file} (sha256 {}): load BEGIN",
-                e.sha256
-            ));
-            let outcome = match load_one(dir, file, &e.sha256) {
-                Ok(()) => "loaded".to_string(),
-                Err(err) => {
-                    error!("native mod {file}: NOT loaded: {err:#}");
-                    format!("not loaded: {err:#}")
-                }
-            };
-            crate::startup_checkpoint(&format!("Native mod {file}: {outcome}"));
-            (e.name, e.sha256, outcome)
-        })
-        .collect()
+    for (index, e) in entries.iter().enumerate() {
+        let file = &e.name;
+        crate::startup_checkpoint(&format!(
+            "Native mod {file} (sha256 {}): load BEGIN",
+            e.sha256
+        ));
+        let result = load_one(dir, file, &e.sha256, &mut |state| {
+            status.set(index, state, String::new())
+        });
+        match result {
+            Ok(()) => status.set(index, LoadState::Loaded, String::new()),
+            Err((state, err)) => {
+                error!("native mod {file}: {}: {err:#}", state.token());
+                status.set(index, state, format!("{err:#}"));
+            }
+        }
+    }
 }
 
-fn load_one(dir: &Path, file: &str, sha: &str) -> Result<()> {
+type LoadError = (LoadState, anyhow::Error);
+
+/// Load one DLL, reporting `Mapping` and `Initializing` through `step` before taking them. An
+/// error names the step it stopped at.
+fn load_one(
+    dir: &Path,
+    file: &str,
+    sha: &str,
+    step: &mut dyn FnMut(LoadState),
+) -> Result<(), LoadError> {
+    let at = |state: LoadState| move |e: anyhow::Error| (state, e);
     // `file` passed `manifest::parse`: one safe `mintmod_*.dll` name inside `dir`.
     let path = dir.join(file);
     // Hold the file open, denying writers, from the hash check until Windows has mapped it, so the
@@ -143,22 +209,32 @@ fn load_one(dir: &Path, file: &str, sha: &str) -> Result<()> {
         .read(true)
         .share_mode(1) // FILE_SHARE_READ
         .open(&path)
-        .with_context(|| format!("open {file}"))?;
+        .with_context(|| format!("open {file}"))
+        .map_err(at(LoadState::Unreadable))?;
     let mut bytes = Vec::new();
     held.read_to_end(&mut bytes)
-        .with_context(|| format!("read {file}"))?;
+        .with_context(|| format!("read {file}"))
+        .map_err(at(LoadState::Unreadable))?;
     let actual = hex(&Sha256::digest(&bytes));
     if !actual.eq_ignore_ascii_case(sha) {
-        bail!(
-            "file changed since it was trusted (sha256 {actual}, trusted {sha}); review it in MINT again"
-        );
+        return Err((
+            LoadState::HashMismatch,
+            anyhow!(
+                "file changed since it was trusted (sha256 {actual}, trusted {sha}); review it in Mintfixed again"
+            ),
+        ));
     }
     // Refuse anything that does not implement the load API before Windows maps it (and so before
     // its DllMain runs).
-    let exports = pe_export_names(&bytes).context("not a valid x64 DLL")?;
+    let exports = pe_export_names(&bytes)
+        .context("not a valid x64 DLL")
+        .map_err(at(LoadState::InvalidImage))?;
     for required in ["mint_mod_api_version", "mint_mod_load"] {
         if !exports.iter().any(|e| e == required) {
-            bail!("does not export {required}: not a MINT native mod");
+            return Err((
+                LoadState::InvalidImage,
+                anyhow!("does not export {required}: not a Mintfixed native mod"),
+            ));
         }
     }
     drop(bytes);
@@ -166,6 +242,7 @@ fn load_one(dir: &Path, file: &str, sha: &str) -> Result<()> {
     warn!(
         "native mod {file}: loading untrusted-by-MINT native code (sha256 {actual}) AT THE PLAYER'S OWN RISK"
     );
+    step(LoadState::Mapping);
     // Its imports resolve from System32 and the game's own folder only: never from mint_native/,
     // the working directory or PATH, none of which MINT hashed.
     let module = unsafe {
@@ -175,14 +252,25 @@ fn load_one(dir: &Path, file: &str, sha: &str) -> Result<()> {
             LOAD_LIBRARY_SEARCH_SYSTEM32 | LOAD_LIBRARY_SEARCH_APPLICATION_DIR,
         )
     }
-    .with_context(|| format!("LoadLibrary {file}"))?;
+    .with_context(|| format!("LoadLibrary {file}"))
+    .map_err(at(LoadState::MapFailed))?;
     drop(held);
+    // From here the DLL is mapped and its DllMain has run, whatever happens next.
     let proc = |name: &CStr| unsafe { GetProcAddress(module, PCSTR(name.as_ptr().cast())) };
     let version: unsafe extern "C" fn() -> u32 = unsafe {
-        std::mem::transmute(proc(c"mint_mod_api_version").context("no mint_mod_api_version")?)
+        std::mem::transmute(
+            proc(c"mint_mod_api_version")
+                .context("no mint_mod_api_version")
+                .map_err(at(LoadState::MapFailed))?,
+        )
     };
-    let load: unsafe extern "C" fn(*const MintApi, *const MintMod) -> i32 =
-        unsafe { std::mem::transmute(proc(c"mint_mod_load").context("no mint_mod_load")?) };
+    let load: unsafe extern "C" fn(*const MintApi, *const MintMod) -> i32 = unsafe {
+        std::mem::transmute(
+            proc(c"mint_mod_load")
+                .context("no mint_mod_load")
+                .map_err(at(LoadState::MapFailed))?,
+        )
+    };
     let unload: Option<unsafe extern "C" fn()> =
         proc(c"mint_mod_unload").map(|f| unsafe { std::mem::transmute(f) });
 
@@ -190,7 +278,10 @@ fn load_one(dir: &Path, file: &str, sha: &str) -> Result<()> {
     if wanted != API_VERSION {
         // ponytail: the DLL stays mapped (its DllMain already ran); unloading it could pull code
         // out from under anything it started.
-        bail!("built for MINT native API v{wanted}, this MINT provides v{API_VERSION}");
+        return Err((
+            LoadState::VersionMismatch,
+            anyhow!("built for native API v{wanted}, this Mintfixed provides v{API_VERSION}"),
+        ));
     }
 
     let stem = &file[..file.len() - 4];
@@ -201,9 +292,13 @@ fn load_one(dir: &Path, file: &str, sha: &str) -> Result<()> {
         data_dir_c: OnceLock::new(),
         name,
     }));
+    step(LoadState::Initializing);
     let status = unsafe { load(&API, mint_mod) };
     if status != 0 {
-        bail!("mint_mod_load returned {status}");
+        return Err((
+            LoadState::InitFailed,
+            anyhow!("mint_mod_load returned {status}"),
+        ));
     }
     LOADED.lock().unwrap().push((mint_mod, unload));
     info!("native mod {file}: loaded (API v{API_VERSION})");
@@ -337,21 +432,46 @@ mod tests {
         });
         std::fs::write(dir.join(MANIFEST), manifest::render(&entries)).unwrap();
 
-        let rows = load_dir(&dir);
-        let outcome = |name: &str| {
-            rows.iter()
-                .find(|(n, ..)| *n == format!("{PREFIX}{name}.dll"))
-                .map(|(.., o)| o.clone())
-                .unwrap()
+        let run = || {
+            let mut status = Status {
+                path: Some(dir.join(STATUS)),
+                session: Session {
+                    pid: 7,
+                    started_unix_ms: 1,
+                },
+                rows: Vec::new(),
+            };
+            load_dir(&dir, &mut status);
+            let text = std::fs::read_to_string(dir.join(STATUS)).unwrap();
+            let (session, rows) = manifest::parse_status(&text).unwrap();
+            assert_eq!(session.pid, 7);
+            assert_eq!(rows, status.rows, "the file holds the final state");
+            rows
         };
-        assert_eq!(outcome("valid"), "loaded");
-        assert!(outcome("no_load").contains("does not export mint_mod_load"));
-        assert!(outcome("bad_version").contains("built for MINT native API v99"));
-        assert!(outcome("fail_init").contains("mint_mod_load returned 7"));
-        assert!(outcome("changed").contains("file changed since it was trusted"));
+        let rows = run();
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == format!("{PREFIX}{name}.dll"))
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(row("valid").state, LoadState::Loaded);
+        let no_load = row("no_load");
+        assert_eq!(no_load.state, LoadState::InvalidImage);
+        assert!(no_load.detail.contains("does not export mint_mod_load"));
+        let bad_version = row("bad_version");
+        assert_eq!(bad_version.state, LoadState::VersionMismatch);
+        assert!(bad_version.state.code_may_have_run());
+        assert!(bad_version.detail.contains("built for native API v99"));
+        let fail_init = row("fail_init");
+        assert_eq!(fail_init.state, LoadState::InitFailed);
+        assert!(fail_init.detail.contains("mint_mod_load returned 7"));
+        let changed = row("changed");
+        assert_eq!(changed.state, LoadState::HashMismatch);
+        assert!(!changed.state.code_may_have_run());
         let tmp_path = tmp.path().display().to_string();
         assert!(
-            rows.iter().all(|(.., o)| !o.contains(&tmp_path)),
+            rows.iter().all(|r| !r.detail.contains(&tmp_path)),
             "{rows:?}"
         );
 
@@ -359,10 +479,13 @@ mod tests {
         let mut text = manifest::render(&entries);
         text.push_str("garbage\n");
         std::fs::write(dir.join(MANIFEST), text).unwrap();
-        let rows = load_dir(&dir);
+        let rows = run();
         assert_eq!(rows.len(), 1);
-        assert!(rows[0].2.starts_with("not loaded:"), "{rows:?}");
+        assert_eq!(rows[0].state, LoadState::Refused);
         std::fs::write(dir.join(MANIFEST), "garbage").unwrap();
-        assert_eq!(load_dir(&dir).len(), 1);
+        assert_eq!(run().len(), 1);
+        // No allowlist: the previous session's rows are replaced by none.
+        std::fs::remove_file(dir.join(MANIFEST)).unwrap();
+        assert!(run().is_empty());
     }
 }

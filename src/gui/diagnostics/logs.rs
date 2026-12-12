@@ -316,10 +316,7 @@ pub(super) fn show(ui: &mut Ui, state: &State) {
                         ("FSD.log", logs.join("FSD.log")),
                         ("mint_hook.log", bin.join("mint_hook.log")),
                         ("bitfix.txt", bin.join("bitfix.txt")),
-                        (
-                            "mint_native/mint_installed.txt",
-                            bin.join("mint_native").join("mint_installed.txt"),
-                        ),
+                        // Not mint_installed.txt: it holds the user's source paths.
                         (
                             "mint_native/mint_load_status.txt",
                             bin.join("mint_native").join("mint_load_status.txt"),

@@ -60,22 +60,41 @@ pub(in crate::gui) fn not_in_mods_list(spec: &ModSpecification) -> bool {
     bitfix_menu::is_lua_spec(spec) || is_native_spec(spec)
 }
 
-/// SHA-256 of a DLL, re-read only when its size or mtime changes (the page asks every frame).
-fn cached_sha(path: &str) -> Option<String> {
-    type Stamped = HashMap<String, (SystemTime, u64, String)>;
-    static CACHE: Mutex<Option<Stamped>> = Mutex::new(None);
-    let meta = std::fs::metadata(path).ok()?;
-    let stamp = (meta.modified().ok()?, meta.len());
-    let mut cache = CACHE.lock().unwrap();
+/// A DLL's hash for display: `Err(())` while a worker thread computes it.
+type DisplaySha = Result<Option<String>, ()>;
+
+/// SHA-256 of a DLL for the page, never for authorization (the page asks every frame). Keyed by
+/// size and mtime; a new stamp is hashed on a worker thread, so a frame never reads a file.
+fn display_sha(ctx: &egui::Context, path: &str) -> DisplaySha {
+    type Stamp = (SystemTime, u64);
+    type Cache = HashMap<String, (Stamp, Option<Option<String>>)>;
+    static CACHE: Mutex<Option<Cache>> = Mutex::new(None);
+    let Some(stamp) = std::fs::metadata(path)
+        .ok()
+        .and_then(|m| Some((m.modified().ok()?, m.len())))
+    else {
+        return Ok(None);
+    };
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     let cache = cache.get_or_insert_with(HashMap::new);
-    if let Some((t, l, sha)) = cache.get(path)
-        && (*t, *l) == stamp
-    {
-        return Some(sha.clone());
+    match cache.get(path) {
+        Some((s, Some(sha))) if *s == stamp => return Ok(sha.clone()),
+        Some((s, None)) if *s == stamp => return Err(()),
+        _ => {}
     }
-    let sha = crate::native_mods::sha256_file(Path::new(path)).ok()?;
-    cache.insert(path.to_string(), (stamp.0, stamp.1, sha.clone()));
-    Some(sha)
+    cache.insert(path.to_owned(), (stamp, None));
+    let (path, ctx) = (path.to_owned(), ctx.clone());
+    std::thread::spawn(move || {
+        let sha = crate::native_mods::sha256_file(Path::new(&path)).ok();
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get_or_insert_with(HashMap::new).get_mut(&path)
+            && entry.0 == stamp
+        {
+            entry.1 = Some(sha);
+        }
+        ctx.request_repaint();
+    });
+    Err(())
 }
 
 fn file_name(path: &str) -> &str {
@@ -88,6 +107,8 @@ enum Trust {
     Untrusted,
     Changed,
     Unreadable,
+    /// The display hash is still being computed.
+    Hashing,
 }
 
 fn trust_with(trusted: &BTreeMap<String, String>, path: &str, sha: Option<&str>) -> Trust {
@@ -100,9 +121,30 @@ fn trust_with(trusted: &BTreeMap<String, String>, path: &str, sha: Option<&str>)
 }
 
 /// For display only: the hash may come from the size/mtime cache.
-fn trust_of(trusted: &BTreeMap<String, String>, path: &str) -> (Trust, Option<String>) {
-    let sha = cached_sha(path);
-    (trust_with(trusted, path, sha.as_deref()), sha)
+fn trust_of(
+    ctx: &egui::Context,
+    trusted: &BTreeMap<String, String>,
+    path: &str,
+) -> (Trust, Option<String>) {
+    match display_sha(ctx, path) {
+        Ok(sha) => (trust_with(trusted, path, sha.as_deref()), sha),
+        Err(()) => (Trust::Hashing, None),
+    }
+}
+
+/// The hover of a loader row: hash, detail, and whether the DLL's own code ran.
+fn status_hover(r: &crate::native_mods::StatusRow) -> String {
+    let ran = if r.state.code_may_have_run() {
+        "Its own code (DllMain or mint_mod_load) ran or may have run."
+    } else {
+        "None of its code ran."
+    };
+    let detail = if r.detail.is_empty() {
+        String::new()
+    } else {
+        format!("\n{}", r.detail)
+    };
+    format!("SHA-256 {}\n{ran}{detail}", r.sha256)
 }
 
 /// The warning on the page and in both dialogs, in the app's own icon and colours.
@@ -119,13 +161,23 @@ fn warning(ui: &mut Ui, title: &str) {
     ui.label(RISK);
 }
 
+/// One DLL of the active profile, with each kind of state kept apart.
 struct Row {
     id: String,
     path: String,
+    /// Its own switch in this profile: the mod's, or for a group member this profile's override.
     enabled: bool,
-    group: Option<String>,
+    /// A shared group's member: the group's name, its entry id in this profile, and whether this
+    /// profile enables the group. Effective enablement needs both switches on.
+    group: Option<(String, String, bool)>,
     trust: Trust,
     sha: Option<String>,
+}
+
+impl Row {
+    fn effective(&self) -> bool {
+        self.enabled && self.group.as_ref().is_none_or(|g| g.2)
+    }
 }
 
 impl App {
@@ -164,7 +216,7 @@ impl App {
 
     /// The dialogs, drawn over every tab.
     pub(in crate::gui) fn show_native_mods(&mut self, ctx: &egui::Context) {
-        self.native_mods_auto_review();
+        self.native_mods_auto_review(ctx);
         if self.native_mods.review.is_none()
             && let Some(path) = self.native_mods.queue.pop_front()
         {
@@ -186,27 +238,36 @@ impl App {
 
     /// Queue a review for every newly seen, enabled, untrusted DLL in the active profile, so
     /// adding several (or importing a profile with several) asks about each.
-    fn native_mods_auto_review(&mut self) {
+    /// A DLL whose hash is still being computed is decided on a later frame.
+    fn native_mods_auto_review(&mut self, ctx: &egui::Context) {
         let revision = self.state.mod_data.revision();
         if self.native_mods.seen_revision == Some(revision) {
             return;
         }
-        self.native_mods.seen_revision = Some(revision);
         let active = self.state.mod_data.active_profile.clone();
         let trusted = &self.state.config.native_mods_trusted;
         let ui = &mut self.native_mods;
+        let mut hashing = false;
         self.state.mod_data.for_each_enabled_mod(&active, |mc| {
             let path = &mc.spec.url;
             if is_native_spec(&mc.spec)
                 && !ui.prompted.contains(path)
                 && !ui.queue.contains(path)
                 && ui.review.as_ref().is_none_or(|r| &r.path != path)
-                && trust_of(trusted, path).0 != Trust::Trusted
             {
-                ui.prompted.insert(path.clone());
-                ui.queue.push_back(path.clone());
+                match trust_of(ctx, trusted, path).0 {
+                    Trust::Trusted => {}
+                    Trust::Hashing => hashing = true,
+                    _ => {
+                        ui.prompted.insert(path.clone());
+                        ui.queue.push_back(path.clone());
+                    }
+                }
             }
         });
+        if !hashing {
+            self.native_mods.seen_revision = Some(revision);
+        }
     }
 
     fn show_native_review(&mut self, ctx: &egui::Context) {
@@ -221,6 +282,12 @@ impl App {
                 Some(sha),
             )
         });
+        // A recorded trust can be revoked even when the file is gone or unreadable.
+        let has_trust = self
+            .state
+            .config
+            .native_mods_trusted
+            .contains_key(&review.path);
         let queued = self.native_mods.queue.len();
         let (mut close, mut trust, mut revoke) = (false, false, false);
         egui::Modal::new(egui::Id::new("mint-native-review")).show(ctx, |ui| {
@@ -233,6 +300,9 @@ impl App {
                 Ok(sha) => ui.monospace(format!("SHA-256: {sha}")),
                 Err(e) => ui.colored_label(ui.visuals().error_fg_color, format!("Cannot read the file: {e}")),
             };
+            if review.sha.is_err() && has_trust {
+                ui.label("You trusted this path before. Its trust can still be revoked.");
+            }
             ui.label("Trust is tied to this exact file. If it changes, it is untrusted again and not installed until you review it again.");
             if queued > 0 {
                 ui.weak(format!("{queued} more DLL(s) wait for review after this one."));
@@ -258,9 +328,9 @@ impl App {
                         .on_disabled_hover_text(if busy { BUSY_HINT } else { "Tick the box first." })
                         .clicked();
                 }
-                let label = if trusted { "Don't trust it (revoke)" } else { "Don't trust it" };
+                let label = if has_trust { "Don't trust it (revoke)" } else { "Don't trust it" };
                 revoke = ui
-                    .add_enabled(!busy || !trusted, mint_text_button(label))
+                    .add_enabled(!(busy && has_trust), mint_text_button(label))
                     .on_hover_text("It will not be installed, and an installed copy is removed from the game.")
                     .on_disabled_hover_text(BUSY_HINT)
                     .clicked();
@@ -405,32 +475,39 @@ impl App {
             .invalidate(&self.state);
     }
 
-    fn native_rows(&self) -> Vec<Row> {
+    fn native_rows(&self, ctx: &egui::Context) -> Vec<Row> {
         let data = &self.state.mod_data;
         let trusted = &self.state.config.native_mods_trusted;
         let mut rows = Vec::new();
-        let mut push = |mc: &crate::state::ModConfig, group: Option<&str>| {
-            if is_native_spec(&mc.spec) {
-                let (trust, sha) = trust_of(trusted, &mc.spec.url);
-                rows.push(Row {
-                    id: mc.id.clone(),
-                    path: mc.spec.url.clone(),
-                    enabled: mc.enabled,
-                    group: group.map(str::to_owned),
-                    trust,
-                    sha,
-                });
-            }
-        };
+        let mut push =
+            |mc: &crate::state::ModConfig, enabled: bool, group: Option<(String, String, bool)>| {
+                if is_native_spec(&mc.spec) {
+                    let (trust, sha) = trust_of(ctx, trusted, &mc.spec.url);
+                    rows.push(Row {
+                        id: mc.id.clone(),
+                        path: mc.spec.url.clone(),
+                        enabled,
+                        group,
+                        trust,
+                        sha,
+                    });
+                }
+            };
         let Some(profile) = data.profiles.get(&data.active_profile) else {
             return rows;
         };
         for item in &profile.mods {
             match item {
-                crate::state::ModOrGroup::Individual(mc) => push(mc, None),
-                crate::state::ModOrGroup::Group { group_name, .. } => {
+                crate::state::ModOrGroup::Individual(mc) => push(mc, mc.enabled, None),
+                crate::state::ModOrGroup::Group {
+                    id,
+                    group_name,
+                    enabled,
+                    member_overrides,
+                } => {
                     for mc in data.groups.get(group_name).iter().flat_map(|g| &g.mods) {
-                        push(mc, Some(group_name));
+                        let group = (group_name.clone(), id.clone(), *enabled);
+                        push(mc, member_overrides.enabled(mc), Some(group));
                     }
                 }
             }
@@ -441,7 +518,7 @@ impl App {
     pub(in crate::gui) fn frame_native_mods_page(&mut self, ctx: &egui::Context) {
         let busy = self.diagnostics_busy();
         let trust_busy = self.install_operation_busy();
-        let rows = self.native_rows();
+        let rows = self.native_rows(ctx);
         let installation = self
             .state
             .config
@@ -520,45 +597,51 @@ impl App {
                         ui.weak("No native DLL mods in this profile.");
                     }
                     for (index, row) in rows.iter().enumerate() {
-                        let installed_name = format!(
-                            "{}{}",
-                            mint_lib::native_manifest::PREFIX,
-                            file_name(&row.path)
-                        );
-                        let is_installed = installed.iter().any(|e| e.source == row.path);
-                        let outcome = status.as_ref().and_then(|(_, rows)| {
-                            rows.iter().find(|(n, ..)| *n == installed_name).map(|(.., o)| o.as_str())
-                        });
+                        let entry = installed.iter().find(|e| e.source == row.path);
                         mod_list_style::row_frame(ui, index, false, None, false, false).show(ui, |ui| {
                             ui.set_min_width(ui.available_width());
                             ui.horizontal(|ui| {
+                                let remove_hint = match &row.group {
+                                    Some((group, ..)) => format!("Remove from shared group {group}: from EVERY profile that uses it (asks first)"),
+                                    None => "Remove from this profile".to_owned(),
+                                };
                                 if ui.add_enabled_ui(!busy, |ui| icon_buttons::delete_button(ui)
-                                    .on_hover_text_at_pointer("Remove from this profile")
+                                    .on_hover_text_at_pointer(remove_hint)
                                     .clicked()).inner
                                 {
-                                    remove = Some(row.id.clone());
+                                    remove = Some((row.id.clone(), row.group.as_ref().map(|g| g.0.clone()), row.path.clone()));
                                 }
                                 let mut enabled = row.enabled;
+                                let toggle_hint = if row.group.is_some() {
+                                    "Enable or disable this group member in this profile only"
+                                } else {
+                                    "Enable or disable this DLL in this profile"
+                                };
                                 if ui.add_enabled_ui(!busy, |ui| ui.add(toggle_switch(&mut enabled))
-                                    .on_hover_text("Enable or disable this DLL in the profile")
+                                    .on_hover_text(toggle_hint)
                                     .changed()).inner
                                 {
-                                    toggle = Some((row.id.clone(), enabled));
+                                    toggle = Some((row.id.clone(), row.group.as_ref().map(|g| g.1.clone()), enabled));
                                 }
                                 ui.label(RichText::new(file_name(&row.path)).strong())
                                     .on_hover_text(&row.path);
-                                if let Some(group) = &row.group {
-                                    ui.weak(format!("in group {group}"));
+                                if let Some((group, _, group_on)) = &row.group {
+                                    ui.weak(if *group_on {
+                                        format!("in group {group}")
+                                    } else {
+                                        format!("in group {group} (group off in this profile)")
+                                    });
                                 }
                                 let (text, color) = match row.trust {
                                     Trust::Trusted => ("Trusted", ui.visuals().warn_fg_color),
                                     Trust::Untrusted => ("Not trusted", ui.visuals().weak_text_color()),
                                     Trust::Changed => ("Changed since you trusted it", ui.visuals().error_fg_color),
                                     Trust::Unreadable => ("File missing or unreadable", ui.visuals().error_fg_color),
+                                    Trust::Hashing => ("Hashing…", ui.visuals().weak_text_color()),
                                 };
                                 ui.label(RichText::new(text).color(color));
                                 ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.add_enabled(row.trust != Trust::Unreadable, mint_text_button("Review…")).clicked() {
+                                    if ui.add_enabled(row.trust != Trust::Hashing, mint_text_button("Review…")).clicked() {
                                         review = Some(row.path.clone());
                                     }
                                 });
@@ -567,22 +650,52 @@ impl App {
                                 let sha = row.sha.as_deref().unwrap_or("-");
                                 ui.monospace(RichText::new(format!("SHA-256 {}", &sha[..sha.len().min(16)])).small())
                                     .on_hover_text(sha);
-                                ui.weak(if is_installed { "Installed" } else { "Not installed" });
-                                if let Some(outcome) = outcome {
-                                    ui.weak(format!("Last game start: {outcome}"));
+                                ui.weak(if row.effective() { "Profile: on" } else { "Profile: off" })
+                                    .on_hover_text("Whether the next Install includes it: its switch, and its group's switch in this profile.");
+                                ui.weak(match entry {
+                                    None => "Not authorized to load",
+                                    Some(e) if row.sha.as_deref() == Some(e.sha256.as_str()) => "Authorized to load",
+                                    Some(_) => "An older copy is authorized: run Install",
+                                })
+                                .on_hover_text("Whether the game's allowlist (written by the last Install) lets it load at the next game start.");
+                                if let (Some(e), Some(installation)) = (entry, &installation) {
+                                    ui.weak(if crate::native_mods::copy_present(installation, e) {
+                                        "Copy present"
+                                    } else {
+                                        "Copy missing"
+                                    });
+                                    let outcome = status
+                                        .as_ref()
+                                        .and_then(|(_, rows)| crate::native_mods::status_for(rows, e));
+                                    match outcome {
+                                        Some(r) => {
+                                            ui.weak(format!("Last game start: {}", r.state.describe()))
+                                                .on_hover_text(status_hover(r));
+                                        }
+                                        None => {
+                                            ui.weak("Not started with this copy yet");
+                                        }
+                                    }
                                 }
                             });
                         });
                     }
-                    if let Some((when, rows)) = &status {
+                    if let Some((session, rows)) = &status {
                         ui.add_space(8.0);
-                        let ago = when.elapsed().map(|d| d.as_secs() / 60).unwrap_or(0);
-                        ui.label(RichText::new(format!("Loader at the last game start ({ago} min ago)")).strong());
+                        let ago = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|now| (now.as_millis().saturating_sub(session.started_unix_ms) / 60_000) as u64)
+                            .unwrap_or(0);
+                        ui.label(RichText::new(format!("Loader, latest game start ({ago} min ago)")).strong());
                         if rows.is_empty() {
-                            ui.weak("No native DLL was loaded.");
+                            ui.weak("No native DLL was authorized.");
                         }
-                        for (name, sha, outcome) in rows {
-                            ui.label(format!("{name}: {outcome}")).on_hover_text(format!("SHA-256 {sha}"));
+                        if rows.iter().any(|r| r.state.in_progress()) {
+                            ui.weak("A step below did not finish: the game crashed, hung or was closed there (or is still starting).");
+                        }
+                        for r in rows {
+                            ui.label(format!("{}: {}", r.name, r.state.describe()))
+                                .on_hover_text(status_hover(r));
                         }
                     }
                 });
@@ -609,26 +722,68 @@ impl App {
         if let Some(path) = review {
             self.open_native_review(path);
         }
-        let active = self.state.mod_data.active_profile.clone();
-        if let Some((id, enabled)) = toggle {
-            self.state.mod_data.for_each_mod_mut(&active, |mc| {
-                if mc.id == id {
-                    mc.enabled = enabled;
-                }
-            });
-            self.save_native_mod_data();
+        if let Some((id, group_entry, enabled)) = toggle {
+            self.native_set_enabled(&id, group_entry.as_deref(), enabled);
         }
-        if let Some(id) = remove {
-            let data = &mut self.state.mod_data;
-            if let Some(profile) = data.profiles.get_mut(&active) {
-                profile.mods.retain(
-                    |item| !matches!(item, crate::state::ModOrGroup::Individual(mc) if mc.id == id),
-                );
+        if let Some((id, group, path)) = remove {
+            self.native_remove(id, group, &path);
+        }
+    }
+
+    /// A DLL's switch in the active profile. For a shared group's member that is this profile's
+    /// member override, as on the Mods tab: never the group's own entry, which every profile shares.
+    fn native_set_enabled(&mut self, id: &str, group_entry: Option<&str>, enabled: bool) {
+        let active = self.state.mod_data.active_profile.clone();
+        let data = self.state.mod_data.deref_mut().deref_mut();
+        if let Some(profile) = data.profiles.get_mut(&active) {
+            for item in &mut profile.mods {
+                match item {
+                    crate::state::ModOrGroup::Individual(mc)
+                        if group_entry.is_none() && mc.id == id =>
+                    {
+                        mc.enabled = enabled;
+                    }
+                    crate::state::ModOrGroup::Group {
+                        id: entry,
+                        group_name,
+                        member_overrides,
+                        ..
+                    } if group_entry == Some(entry.as_str()) => {
+                        if let Some(mc) = data
+                            .groups
+                            .get_mut(group_name)
+                            .and_then(|g| g.mods.iter_mut().find(|mc| mc.id == id))
+                        {
+                            member_overrides.set(mc, enabled);
+                        }
+                    }
+                    _ => {}
+                }
             }
-            for group in data.groups.values_mut() {
-                group.mods.retain(|mc| mc.id != id);
+        }
+        self.save_native_mod_data();
+    }
+
+    /// Remove a DLL as its row's button says: from this profile, or (a shared group's member)
+    /// through the Mods tab's own confirmation, which says every profile using the group loses it.
+    fn native_remove(&mut self, id: String, group: Option<String>, path: &str) {
+        match group {
+            Some(group_name) => {
+                self.pending_group_mod_removal = Some(PendingGroupModRemoval {
+                    group_name,
+                    mod_id: id,
+                    mod_name: file_name(path).to_owned(),
+                });
             }
-            self.save_native_mod_data();
+            None => {
+                let active = self.state.mod_data.active_profile.clone();
+                if let Some(profile) = self.state.mod_data.profiles.get_mut(&active) {
+                    profile.mods.retain(
+                        |item| !matches!(item, crate::state::ModOrGroup::Individual(mc) if mc.id == id),
+                    );
+                }
+                self.save_native_mod_data();
+            }
         }
     }
 
@@ -672,5 +827,110 @@ impl App {
         if install {
             self.start_install_for_active(ctx);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{ModConfig, ModGroup, ModOrGroup};
+
+    fn app() -> (tempfile::TempDir, App) {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = crate::Dirs::from_path(dir.path()).unwrap();
+        std::fs::write(
+            dirs.config_dir.join("mod_data.json"),
+            serde_json::to_vec(&crate::state::VersionAnnotatedModData::default()).unwrap(),
+        )
+        .unwrap();
+        let app = App::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            dirs,
+            None,
+        )
+        .unwrap();
+        (dir, app)
+    }
+
+    fn dll(id: &str) -> ModConfig {
+        ModConfig {
+            id: id.into(),
+            description: None,
+            member_id: None,
+            spec: ModSpecification::new(format!("C:/m/{id}.dll")),
+            enabled: true,
+            required: false,
+            priority: 0,
+        }
+    }
+
+    /// Profiles P and Q both use shared group G (member `g`); P also has its own `own`.
+    fn shared(app: &mut App) {
+        let data = app.state.mod_data.deref_mut().deref_mut();
+        let group = ModGroup {
+            id: "group".into(),
+            description: None,
+            tint_color: None,
+            mods: vec![dll("g")],
+        };
+        data.groups.insert("G".into(), group);
+        let entry = |id: &str| -> ModOrGroup {
+            serde_json::from_value(
+                serde_json::json!({"id": id, "group_name": "G", "enabled": true}),
+            )
+            .unwrap()
+        };
+        for (name, mods) in [
+            (
+                "P",
+                vec![ModOrGroup::Individual(dll("own")), entry("p-entry")],
+            ),
+            ("Q", vec![entry("q-entry")]),
+        ] {
+            let profile = data.profiles.entry(name.into()).or_insert_with(|| {
+                serde_json::from_value(serde_json::json!({"mods": []})).unwrap()
+            });
+            profile.mods = mods;
+        }
+        data.active_profile = "P".into();
+    }
+
+    fn enabled_in(app: &App, profile: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        app.state
+            .mod_data
+            .for_each_enabled_mod(profile, |mc| out.push(mc.id.clone()));
+        out
+    }
+
+    #[test]
+    fn a_group_member_switch_changes_this_profile_only() {
+        let (_dir, mut app) = app();
+        shared(&mut app);
+        app.native_set_enabled("g", Some("p-entry"), false);
+        assert_eq!(enabled_in(&app, "P"), ["own"]);
+        assert_eq!(
+            enabled_in(&app, "Q"),
+            ["g"],
+            "the shared group itself is unchanged"
+        );
+        app.native_set_enabled("own", None, false);
+        assert!(enabled_in(&app, "P").is_empty());
+    }
+
+    #[test]
+    fn removal_is_what_the_button_says() {
+        let (_dir, mut app) = app();
+        shared(&mut app);
+        app.native_remove("own".into(), None, "C:/m/own.dll");
+        assert_eq!(enabled_in(&app, "P"), ["g"]);
+        // A shared member is not removed silently: the shared-group confirmation opens.
+        app.native_remove("g".into(), Some("G".into()), "C:/m/g.dll");
+        assert_eq!(enabled_in(&app, "Q"), ["g"]);
+        assert!(
+            app.pending_group_mod_removal
+                .as_ref()
+                .is_some_and(|p| p.group_name == "G" && p.mod_id == "g")
+        );
     }
 }

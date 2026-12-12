@@ -433,6 +433,11 @@ pub fn installed(installation: &DRGInstallation) -> Vec<Entry> {
     read_allowlist(&dir_of(installation)).unwrap_or_default()
 }
 
+/// Whether the installed copy for `entry` is on disk (it can vanish, or be held aside).
+pub fn copy_present(installation: &DRGInstallation, entry: &Entry) -> bool {
+    dir_of(installation).join(&entry.name).is_file()
+}
+
 /// What an install leaves in `mint_native/`, allowlist first, for the install tracker.
 pub fn installed_files(bin: &Path) -> Vec<PathBuf> {
     let dir = bin.join(DIR);
@@ -446,21 +451,20 @@ pub fn installed_files(bin: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// What the hook reported at the last game start: when, and per DLL `(name, sha256, outcome)`.
-pub type LoadStatus = (std::time::SystemTime, Vec<(String, String, String)>);
+pub use mint_lib::native_manifest::{Session, StatusRow};
 
-pub fn load_status(installation: &DRGInstallation) -> Option<LoadStatus> {
-    let path = dir_of(installation).join(STATUS);
-    let when = std::fs::metadata(&path).ok()?.modified().ok()?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    let rows = text
-        .lines()
-        .filter_map(|l| {
-            let mut f = l.splitn(3, '\t');
-            Some((f.next()?.into(), f.next()?.into(), f.next()?.into()))
-        })
-        .collect();
-    Some((when, rows))
+/// What the hook recorded for the latest game session, step by step. `None` without a status
+/// file in the current format.
+pub fn load_status(installation: &DRGInstallation) -> Option<(Session, Vec<StatusRow>)> {
+    manifest::parse_status(&std::fs::read_to_string(dir_of(installation).join(STATUS)).ok()?)
+}
+
+/// The status row that describes `entry` as installed now: same file (by name identity) AND the
+/// same bytes. A row for an earlier build of the same name says nothing about this one.
+pub fn status_for<'a>(rows: &'a [StatusRow], entry: &Entry) -> Option<&'a StatusRow> {
+    rows.iter().find(|r| {
+        name_key(&r.name) == name_key(&entry.name) && r.sha256.eq_ignore_ascii_case(&entry.sha256)
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
