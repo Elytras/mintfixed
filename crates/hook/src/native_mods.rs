@@ -21,8 +21,8 @@ use std::{
 
 use anyhow::{Context, Result, anyhow};
 use mint_lib::native_manifest::{
-    self as manifest, BOOTSTRAP, DATA_DIR, INSTALL_ID, LoadState, MANIFEST, PREFIX, STATUS,
-    Session, StatusRow,
+    self as manifest, BOOTSTRAP, DATA_DIR, INSTALL_ID, LoadState, MANIFEST, STATUS, Session,
+    StatusRow,
 };
 use sha2::{Digest, Sha256};
 use tracing::{debug, error, info, warn};
@@ -266,7 +266,12 @@ fn load_one(
     step: &mut dyn FnMut(LoadState),
 ) -> Result<(), LoadError> {
     let at = |state: LoadState| move |e: anyhow::Error| (state, e);
-    // `file` passed `manifest::parse`: one safe `mintmod_*.dll` name inside `dir`.
+    // `file` passed `manifest::parse`: one safe `mintmod_*.dll` name inside `dir`. Checked again
+    // here, before anything is opened, because its mod name becomes a folder name below.
+    let name = manifest::mod_name(file)
+        .filter(|_| manifest::is_safe_name(file))
+        .ok_or_else(|| (LoadState::Unreadable, anyhow!("unsafe mod name {file:?}")))?
+        .to_string();
     let path = dir.join(file);
     // Hold the file open, denying writers, from the hash check until Windows has mapped it, so the
     // image that runs is the one that was hashed.
@@ -349,8 +354,6 @@ fn load_one(
         ));
     }
 
-    let stem = &file[..file.len() - 4];
-    let name = stem[PREFIX.len()..].to_string();
     let mint_mod: ModRef = Box::leak(Box::new(MintMod {
         name_c: CString::new(name.clone()).unwrap_or_default(),
         // Shared by every installation: `<data_dir>/native_mods/data/<mod>/`.
@@ -443,7 +446,7 @@ fn pe_export_names(bytes: &[u8]) -> Result<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mint_lib::native_manifest::Entry;
+    use mint_lib::native_manifest::{Entry, PREFIX};
 
     /// Build `tests/fixtures/native_mod.rs` as `mintmod_<name>.dll` in `dir`.
     fn fixture(dir: &Path, name: &str, cfg: Option<&str>) -> PathBuf {

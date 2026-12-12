@@ -40,29 +40,36 @@ pub struct Entry {
 }
 
 /// A file name that stays inside the storage folder and means the same file on every OS: one plain
-/// `mintmod_*.dll` name, no separators, drive or stream (`:`), no character Windows refuses or
-/// rewrites, no trailing dot or space, and no reserved device name (CON, NUL, COM1, ...).
+/// `mintmod_<name>.dll` name, no separators, drive or stream (`:`), no character Windows refuses or
+/// rewrites, no trailing dot or space, and no reserved device name (CON, NUL, COM1, ...). `<name>`
+/// is also the mod's own data folder, so it must pass those rules on its own (no `..`, no `CON`).
 /// Pure string checks, so Linux and Windows agree.
 pub fn is_safe_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    let Some(middle) = name
-        .strip_prefix(PREFIX)
-        .filter(|_| lower.ends_with(".dll"))
-        .map(|rest| &rest[..rest.len() - 4])
-    else {
-        return false;
-    };
-    !middle.is_empty()
-        && name.len() <= 200
-        && !is_reserved_device(name)
-        && !name.ends_with(['.', ' '])
-        && !name
+    name.len() <= 200 && mod_name(name).is_some_and(is_safe_component)
+}
+
+/// The mod's name in an installed name `mintmod_<name>.dll`, which is also its data folder's
+/// name. Only meaningful for a name `is_safe_name` accepted.
+pub fn mod_name(installed: &str) -> Option<&str> {
+    let rest = installed.strip_prefix(PREFIX)?;
+    let cut = rest.len().checked_sub(4)?;
+    (rest.is_char_boundary(cut) && rest[cut..].eq_ignore_ascii_case(".dll")).then(|| &rest[..cut])
+}
+
+/// One path component that Windows and Linux both take as written: not empty, `.` or `..` (those
+/// end in a dot), no trailing dot or space (Windows drops them), no reserved device name, no
+/// separator, stream or other character Windows refuses.
+fn is_safe_component(s: &str) -> bool {
+    !s.is_empty()
+        && !s.ends_with(['.', ' '])
+        && !is_reserved_device(s)
+        && !s
             .chars()
             .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
 }
 
-/// Windows maps these names, with any extension, to devices. The `mintmod_` prefix already keeps
-/// them out; the check stays so the rule does not silently depend on the prefix.
+/// Windows maps these names, with any extension, to devices. The `mintmod_` prefix keeps them out
+/// of installed names, but not out of the mod's name, which is its data folder.
 fn is_reserved_device(name: &str) -> bool {
     let base = name.split('.').next().unwrap_or(name);
     let base = base.trim_end_matches(' ').to_ascii_uppercase();
@@ -360,9 +367,14 @@ mod tests {
 
     #[test]
     fn names_are_judged_the_same_on_every_os() {
-        for good in ["mintmod_a.dll", "mintmod_My Mod.v2.DLL", "mintmod_con.dll"] {
+        for good in [
+            "mintmod_a.dll",
+            "mintmod_My Mod.v2.DLL",
+            "mintmod_console.dll",
+        ] {
             assert!(is_safe_name(good), "{good}");
         }
+        assert_eq!(mod_name("mintmod_My Mod.v2.DLL"), Some("My Mod.v2"));
         for bad in [
             "",
             "a.dll",
@@ -377,6 +389,14 @@ mod tests {
             "mintmod_a.dll ",
             "mintmod_a?.dll",
             "mintmod_a\u{1}.dll",
+            // The mod's name is its data folder: it must be a safe folder name by itself.
+            "mintmod_..dll",
+            "mintmod_...dll",
+            "mintmod_a..dll",
+            "mintmod_a .dll",
+            "mintmod_CON.dll",
+            "mintmod_nul.txt.dll",
+            "mintmod_com1.dll",
         ] {
             assert!(!is_safe_name(bad), "{bad:?}");
         }

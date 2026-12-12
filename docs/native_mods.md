@@ -103,8 +103,8 @@ install again.
    cannot load at the next game start even if its file cannot be deleted (a running game holds
    it). Then the copy is deleted, or renamed `.revoked` (`.revoked1`…`.revoked9` when that name is
    taken: the rename never replaces an existing file); the new name is recorded before the
-   rename, and the record is dropped only once the file is really gone. Only `.revoked` files with a record are
-   ever deleted. If the allowlist cannot be rewritten, or the trust
+   rename, and the record is dropped only once the file is really gone. Only `.revoked` files
+   with a record are ever deleted. If the allowlist cannot be rewritten, or the trust
    cannot be saved, MINT says so instead of reporting a successful revoke. A running game keeps
    running a DLL it has already loaded until DRG exits. Trust cannot change while an install or
    cache update runs.
@@ -113,7 +113,8 @@ install again.
    with its header, and every line must have a 64-digit lowercase SHA-256, a safe installed name
    and the trusted source path; a name is safe only as one `mintmod_*.dll` file name without
    separators, `:`, characters Windows refuses, a trailing dot or space, or a reserved device name
-   (CON, NUL, COM1…). **If any line fails, or the file cannot be read, no native mod loads.** Then
+   (CON, NUL, COM1…). The `<name>` in `mintmod_<name>.dll` is also the mod's data folder, so it
+   must pass the same rules on its own: `mintmod_CON.dll` or `mintmod_..dll` is refused. **If any line fails, or the file cannot be read, no native mod loads.** Then
    for each line it:
    - logs a warning that it is about to run native code;
    - opens the file denying writers and keeps it open until it is mapped, so the bytes hashed are
